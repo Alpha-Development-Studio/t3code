@@ -3,12 +3,24 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
+import { ProjectId, ThreadId } from "./baseSchemas.ts";
 import { OrchestrationProjectShell } from "./orchestrationProject.ts";
 
 import {
+  CortexExecutionAttemptSummary,
+  CortexPlanPreview,
+  cortexDependencyEligibleTaskKeys,
   ProjectFaviconPath,
   ReceivedProjectIcon,
   StoredProjectIcon,
+  ProjectCortexApproveExecutionInput,
+  ProjectCortexCreateExecutionInput,
+  ProjectCortexCreateExecutionResult,
+  ProjectCortexExecutionError,
+  ProjectCortexExecutionsInput,
+  ProjectCortexExecutionsResult,
+  ProjectCortexStartExecutionInput,
+  ProjectCortexStartExecutionResult,
   ProjectReadFileError,
   ProjectReadFileInput,
   ProjectReadFileResult,
@@ -25,6 +37,81 @@ import {
 const decodeProjectCreatePayload = Schema.decodeUnknownSync(ProjectCreatePayload);
 const decodeProjectUpdatePayload = Schema.decodeUnknownSync(ProjectUpdatePayload);
 const decodeProjectMutation = Schema.decodeUnknownSync(ProjectMutation);
+
+describe("Cortex plan preview compatibility", () => {
+  it("does not use a legacy ready list or a list on an invalid plan", () => {
+    const decode = Schema.decodeUnknownSync(CortexPlanPreview);
+    const legacy = decode({
+      tasks: [],
+      completed: [],
+      warnings: [],
+      validationError: null,
+      readyTaskKeys: ["P1"],
+    });
+    expect(cortexDependencyEligibleTaskKeys(legacy)).toBeUndefined();
+    const current = decode({ ...legacy, dependencyEligibleTaskKeys: ["P2"] });
+    expect(cortexDependencyEligibleTaskKeys(current)).toEqual(["P2"]);
+    expect(
+      cortexDependencyEligibleTaskKeys({ ...current, validationError: "Cycle" }),
+    ).toBeUndefined();
+    expect(
+      cortexDependencyEligibleTaskKeys({ ...current, dependencyEligibleTaskKeys: [] }),
+    ).toEqual([]);
+  });
+});
+
+describe("Cortex execution RPC", () => {
+  it("round-trips project-scoped execution summaries", () => {
+    const roundTrip = <S extends Schema.Codec<unknown, unknown>>(schema: S, value: S["Type"]) =>
+      Schema.decodeUnknownSync(schema)(Schema.encodeSync(schema)(value));
+    const projectId = ProjectId.make("project:cortex");
+    const attempt = {
+      attemptId: "attempt-1",
+      taskKey: "P1",
+      status: "awaiting_approval" as const,
+      threadId: null,
+      worktreePath: null,
+      approvalBy: null,
+      approvalAt: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+
+    expect(roundTrip(CortexExecutionAttemptSummary, attempt)).toEqual(attempt);
+    expect(roundTrip(ProjectCortexExecutionsInput, { projectId }).projectId).toBe(projectId);
+    expect(
+      roundTrip(ProjectCortexApproveExecutionInput, { projectId, attemptId: "attempt-1" }),
+    ).toEqual({ projectId, attemptId: "attempt-1" });
+    expect(roundTrip(ProjectCortexExecutionsResult, { attempts: [attempt] })).toEqual({
+      attempts: [attempt],
+    });
+    expect(roundTrip(ProjectCortexCreateExecutionInput, { projectId, taskKey: "P1" })).toEqual({
+      projectId,
+      taskKey: "P1",
+    });
+    expect(roundTrip(ProjectCortexCreateExecutionResult, { attempt })).toEqual({ attempt });
+    const threadId = ThreadId.make("thread:cortex");
+    expect(
+      roundTrip(ProjectCortexStartExecutionInput, {
+        projectId,
+        attemptId: "attempt-1",
+        threadId,
+      }),
+    ).toEqual({ projectId, attemptId: "attempt-1", threadId });
+    expect(roundTrip(ProjectCortexStartExecutionResult, { attempt })).toEqual({ attempt });
+
+    const error = new ProjectCortexExecutionError({
+      projectId,
+      attemptId: "attempt-1",
+      message: "Execution attempt was not found.",
+    });
+    expect(roundTrip(ProjectCortexExecutionError, error)).toMatchObject({
+      _tag: "ProjectCortexExecutionError",
+      projectId,
+      attemptId: "attempt-1",
+    });
+  });
+});
 
 describe("project RPC errors", () => {
   it("keeps whitespace in file paths across the wire", () => {

@@ -261,6 +261,15 @@ import {
   OrchestrationV2ThreadLaunchError,
 } from "./orchestrationV2.ts";
 import {
+  ProjectCortexApproveExecutionInput,
+  ProjectCortexApproveExecutionResult,
+  ProjectCortexCreateExecutionInput,
+  ProjectCortexCreateExecutionResult,
+  ProjectCortexExecutionError,
+  ProjectCortexExecutionsInput,
+  ProjectCortexExecutionsResult,
+  ProjectCortexStartExecutionInput,
+  ProjectCortexStartExecutionResult,
   ProjectCreateNewInput,
   ProjectCreateNewResult,
   ProjectCreateFromThreadInput,
@@ -442,6 +451,10 @@ export const WS_METHODS = {
   projectsListEntries: "projects.listEntries",
   projectsListIgnoredFiles: "projects.listIgnoredFiles",
   projectsReadFile: "projects.readFile",
+  projectsCortexExecutions: "projects.cortexExecutions",
+  projectsCortexApproveExecution: "projects.cortexApproveExecution",
+  projectsCortexCreateExecution: "projects.cortexCreateExecution",
+  projectsCortexStartExecution: "projects.cortexStartExecution",
   projectsSearchContents: "projects.searchContents",
   projectsSearchEntries: "projects.searchEntries",
   projectsWriteFile: "projects.writeFile",
@@ -1537,6 +1550,30 @@ const WsProjectsReadFileRpc = Rpc.make(WS_METHODS.projectsReadFile, {
   error: Schema.Union([ProjectReadFileError, EnvironmentAuthorizationError]),
 });
 
+const WsProjectsCortexExecutionsRpc = Rpc.make(WS_METHODS.projectsCortexExecutions, {
+  payload: ProjectCortexExecutionsInput,
+  success: ProjectCortexExecutionsResult,
+  error: Schema.Union([ProjectCortexExecutionError, EnvironmentAuthorizationError]),
+});
+
+const WsProjectsCortexApproveExecutionRpc = Rpc.make(WS_METHODS.projectsCortexApproveExecution, {
+  payload: ProjectCortexApproveExecutionInput,
+  success: ProjectCortexApproveExecutionResult,
+  error: Schema.Union([ProjectCortexExecutionError, EnvironmentAuthorizationError]),
+});
+
+const WsProjectsCortexCreateExecutionRpc = Rpc.make(WS_METHODS.projectsCortexCreateExecution, {
+  payload: ProjectCortexCreateExecutionInput,
+  success: ProjectCortexCreateExecutionResult,
+  error: Schema.Union([ProjectCortexExecutionError, EnvironmentAuthorizationError]),
+});
+
+const WsProjectsCortexStartExecutionRpc = Rpc.make(WS_METHODS.projectsCortexStartExecution, {
+  payload: ProjectCortexStartExecutionInput,
+  success: ProjectCortexStartExecutionResult,
+  error: Schema.Union([ProjectCortexExecutionError, EnvironmentAuthorizationError]),
+});
+
 const WsProjectsWriteFileRpc = Rpc.make(WS_METHODS.projectsWriteFile, {
   payload: ProjectWriteFileInput,
   success: ProjectWriteFileResult,
@@ -2383,6 +2420,10 @@ export const WsRpcGroup = RpcGroup.make(
   WsProjectsListEntriesRpc,
   WsProjectsListIgnoredFilesRpc,
   WsProjectsReadFileRpc,
+  WsProjectsCortexExecutionsRpc,
+  WsProjectsCortexApproveExecutionRpc,
+  WsProjectsCortexCreateExecutionRpc,
+  WsProjectsCortexStartExecutionRpc,
   WsProjectsSearchContentsRpc,
   WsProjectsSearchEntriesRpc,
   WsProjectsEnsureScratchRpc,

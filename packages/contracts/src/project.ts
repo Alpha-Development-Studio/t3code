@@ -489,6 +489,85 @@ export const ProjectReadFileResult = Schema.Struct({
 });
 export type ProjectReadFileResult = typeof ProjectReadFileResult.Type;
 
+export const CortexExecutionStatus = Schema.Literals([
+  "awaiting_approval",
+  "approved",
+  "rejected",
+  "running",
+  "verifying",
+  "verified",
+  "blocked",
+  "interrupted",
+]);
+export type CortexExecutionStatus = typeof CortexExecutionStatus.Type;
+
+export const CortexExecutionAttemptSummary = Schema.Struct({
+  attemptId: TrimmedNonEmptyString,
+  taskKey: TrimmedNonEmptyString,
+  status: CortexExecutionStatus,
+  threadId: Schema.NullOr(Schema.String),
+  worktreePath: Schema.NullOr(Schema.String),
+  approvalBy: Schema.NullOr(Schema.String),
+  approvalAt: Schema.NullOr(Schema.String),
+  createdAt: Schema.String,
+  updatedAt: Schema.String,
+});
+export type CortexExecutionAttemptSummary = typeof CortexExecutionAttemptSummary.Type;
+
+export const ProjectCortexExecutionsInput = Schema.Struct({
+  projectId: ProjectId,
+});
+export type ProjectCortexExecutionsInput = typeof ProjectCortexExecutionsInput.Type;
+
+export const ProjectCortexExecutionsResult = Schema.Struct({
+  attempts: Schema.Array(CortexExecutionAttemptSummary),
+});
+export type ProjectCortexExecutionsResult = typeof ProjectCortexExecutionsResult.Type;
+
+export const ProjectCortexApproveExecutionInput = Schema.Struct({
+  projectId: ProjectId,
+  attemptId: TrimmedNonEmptyString,
+});
+export type ProjectCortexApproveExecutionInput = typeof ProjectCortexApproveExecutionInput.Type;
+
+export const ProjectCortexApproveExecutionResult = Schema.Struct({
+  attempt: CortexExecutionAttemptSummary,
+});
+export type ProjectCortexApproveExecutionResult = typeof ProjectCortexApproveExecutionResult.Type;
+
+export const ProjectCortexCreateExecutionInput = Schema.Struct({
+  projectId: ProjectId,
+  taskKey: TrimmedNonEmptyString,
+});
+export type ProjectCortexCreateExecutionInput = typeof ProjectCortexCreateExecutionInput.Type;
+
+export const ProjectCortexCreateExecutionResult = Schema.Struct({
+  attempt: CortexExecutionAttemptSummary,
+});
+export type ProjectCortexCreateExecutionResult = typeof ProjectCortexCreateExecutionResult.Type;
+
+export const ProjectCortexStartExecutionInput = Schema.Struct({
+  projectId: ProjectId,
+  attemptId: TrimmedNonEmptyString,
+  threadId: ThreadId,
+});
+export type ProjectCortexStartExecutionInput = typeof ProjectCortexStartExecutionInput.Type;
+
+export const ProjectCortexStartExecutionResult = Schema.Struct({
+  attempt: CortexExecutionAttemptSummary,
+});
+export type ProjectCortexStartExecutionResult = typeof ProjectCortexStartExecutionResult.Type;
+
+export class ProjectCortexExecutionError extends Schema.TaggedError<ProjectCortexExecutionError>()(
+  "ProjectCortexExecutionError",
+  {
+    projectId: ProjectId,
+    attemptId: Schema.optional(TrimmedNonEmptyString),
+    message: TrimmedNonEmptyString,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {}
+
 export const ProjectFileFailure = Schema.Literals([
   "workspace_path_outside_root",
   "resolved_path_outside_root",
