@@ -1,4 +1,8 @@
-import { CortexPlanTask, type CortexPlanTask as CortexPlanTaskType } from "@t3tools/contracts";
+import {
+  CortexExecutionStatus,
+  CortexPlanTask,
+  type CortexPlanTask as CortexPlanTaskType,
+} from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -6,17 +10,6 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { evaluateCortexVerification } from "./CortexVerification.ts";
 import * as CortexWorktreeVerification from "./CortexWorktreeVerification.ts";
-
-export const CortexExecutionStatus = Schema.Literals([
-  "awaiting_approval",
-  "approved",
-  "rejected",
-  "running",
-  "verifying",
-  "verified",
-  "blocked",
-  "interrupted",
-]);
 
 const AttemptRow = Schema.Struct({
   attempt_id: Schema.String,
@@ -53,6 +46,10 @@ export class CortexExecutionStateError extends Schema.TaggedError<CortexExecutio
     return `Cortex execution cannot ${this.operation} in its current state.`;
   }
 }
+
+export type CortexExecutionAttempt = typeof AttemptRow.Type & {
+  readonly task: CortexPlanTaskType;
+};
 
 const decodeRow = Schema.decodeUnknownEffect(AttemptRow);
 const taskJson = Schema.fromJsonString(CortexPlanTask);
@@ -112,10 +109,10 @@ export class CortexExecutionStore extends Context.Service<
     readonly recoverInterrupted: (at: string) => Effect.Effect<number, CortexExecutionStoreError>;
     readonly get: (
       attemptId: string,
-    ) => Effect.Effect<
-      (typeof AttemptRow.Type & { readonly task: CortexPlanTaskType }) | null,
-      CortexExecutionStoreError
-    >;
+    ) => Effect.Effect<CortexExecutionAttempt | null, CortexExecutionStoreError>;
+    readonly listByProject: (
+      projectId: string,
+    ) => Effect.Effect<ReadonlyArray<CortexExecutionAttempt>, CortexExecutionStoreError>;
   }
 >()("t3/workspace/CortexExecutionStore") {}
 
@@ -134,6 +131,23 @@ const make = Effect.gen(function* () {
       return { ...row, task: yield* decodeTask(row.task_json) };
     },
     Effect.mapError(error("read")),
+  );
+
+  const listByProject: CortexExecutionStore["Service"]["listByProject"] = Effect.fn(
+    "CortexExecutionStore.listByProject",
+  )(
+    function* (projectId) {
+      const rows = yield* sql`SELECT * FROM cortex_execution_attempts
+        WHERE project_id = ${projectId}
+        ORDER BY created_at, attempt_id`;
+      return yield* Effect.forEach(rows, (row) =>
+        Effect.gen(function* () {
+          const decoded = yield* decodeRow(row);
+          return { ...decoded, task: yield* decodeTask(decoded.task_json) };
+        }),
+      );
+    },
+    Effect.mapError(error("list")),
   );
 
   const create: CortexExecutionStore["Service"]["create"] = Effect.fn(
@@ -338,6 +352,7 @@ const make = Effect.gen(function* () {
     finishVerification,
     recoverInterrupted,
     get,
+    listByProject,
   });
 });
 

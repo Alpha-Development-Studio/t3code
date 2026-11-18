@@ -77,6 +77,19 @@ describe("RPC authorization scopes", () => {
     }
   });
 
+  it("separates reading Cortex execution state from changing it", () => {
+    expect(requiredScopeForRpcMethod(WS_METHODS.projectsCortexExecutions)).toBe(
+      AuthOrchestrationReadScope,
+    );
+    for (const method of [
+      WS_METHODS.projectsCortexApproveExecution,
+      WS_METHODS.projectsCortexCreateExecution,
+      WS_METHODS.projectsCortexStartExecution,
+    ]) {
+      expect(requiredScopeForRpcMethod(method)).toBe(AuthOrchestrationOperateScope);
+    }
+  });
+
   it("still lets readers load settings the way installed Swift clients ask", () => {
     expect(requiredScopeForRpcMethod("server.getSettings")).toBe(AuthOrchestrationReadScope);
   });

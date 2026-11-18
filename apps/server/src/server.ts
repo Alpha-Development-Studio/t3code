@@ -131,6 +131,7 @@ import * as ProjectFaviconResolver from "./project/ProjectFaviconResolver.ts";
 import * as T3ProjectFileLoader from "./project/T3ProjectFileLoader.ts";
 import * as RepositoryIdentityResolver from "./project/RepositoryIdentityResolver.ts";
 import * as CortexExecutionRecovery from "./workspace/CortexExecutionRecovery.ts";
+import * as CortexExecutions from "./workspace/CortexExecutions.ts";
 import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
 import * as KnownWorkspaces from "./workspace/KnownWorkspaces.ts";
 import * as WorkspaceFileSystem from "./workspace/WorkspaceFileSystem.ts";
@@ -556,7 +557,9 @@ const layerWorkspace = Layer.mergeAll(
   layerWorkspaceFileSystem,
 );
 
-const layerCortexExecution = CortexExecutionRecovery.layer;
+const layerCortexExecution = CortexExecutions.layer.pipe(
+  Layer.provideMerge(CortexExecutionRecovery.layer),
+);
 
 const layerProjectFaviconResolver = ProjectFaviconResolver.layer.pipe(
   Layer.provide(WorkspacePaths.layer),

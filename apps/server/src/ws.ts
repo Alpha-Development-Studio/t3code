@@ -208,6 +208,7 @@ import {
 import { parseBase64DataUrl } from "./imageMime.ts";
 import { deletePendingAttachment, issueAttachmentUploadUrl } from "./assets/AttachmentUpload.ts";
 import * as PortScanner from "./preview/PortScanner.ts";
+import * as CortexExecutions from "./workspace/CortexExecutions.ts";
 import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
 import * as KnownWorkspaces from "./workspace/KnownWorkspaces.ts";
 import * as WorkspaceFileSystem from "./workspace/WorkspaceFileSystem.ts";
@@ -1558,6 +1559,7 @@ export const layerWsRpc = (
       const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
       const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
       const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+      const cortexExecutions = yield* CortexExecutions.CortexExecutions;
       const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
       const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
       const rpcClientIds = yield* Ref.make(new Set<RpcClientId>());
@@ -3021,6 +3023,47 @@ export const layerWsRpc = (
                   ...projectFileFailureContext(cause),
                   cause,
                 }),
+            ),
+          ),
+        [WS_METHODS.projectsCortexExecutions]: (input) =>
+          cortexExecutions.list(input.projectId).pipe(Effect.map((attempts) => ({ attempts }))),
+        [WS_METHODS.projectsCortexApproveExecution]: (input) =>
+          DateTime.now.pipe(
+            Effect.flatMap((now) =>
+              cortexExecutions
+                .approve({
+                  projectId: input.projectId,
+                  attemptId: input.attemptId,
+                  actor: currentSession.subject,
+                  at: DateTime.formatIso(now),
+                })
+                .pipe(Effect.map((attempt) => ({ attempt }))),
+            ),
+          ),
+        [WS_METHODS.projectsCortexCreateExecution]: (input) =>
+          Effect.all([DateTime.now, random.uuidV4()]).pipe(
+            Effect.flatMap(([now, attemptId]) =>
+              cortexExecutions
+                .create({
+                  projectId: input.projectId,
+                  taskKey: input.taskKey,
+                  attemptId,
+                  at: DateTime.formatIso(now),
+                })
+                .pipe(Effect.map((attempt) => ({ attempt }))),
+            ),
+          ),
+        [WS_METHODS.projectsCortexStartExecution]: (input) =>
+          DateTime.now.pipe(
+            Effect.flatMap((now) =>
+              cortexExecutions
+                .start({
+                  projectId: input.projectId,
+                  attemptId: input.attemptId,
+                  threadId: input.threadId,
+                  at: DateTime.formatIso(now),
+                })
+                .pipe(Effect.map((attempt) => ({ attempt }))),
             ),
           ),
         [WS_METHODS.projectsMutate]: (mutation) =>
