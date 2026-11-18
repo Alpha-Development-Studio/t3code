@@ -446,6 +446,38 @@ export const ProjectReadFileInput = Schema.Struct({
 });
 export type ProjectReadFileInput = typeof ProjectReadFileInput.Type;
 
+export const CortexPlanTask = Schema.Struct({
+  key: Schema.String,
+  title: Schema.String,
+  prompt: Schema.String,
+  dependsOn: Schema.Array(Schema.String),
+  verification: Schema.Array(Schema.String),
+  taskType: Schema.String,
+  impact: Schema.Number,
+  selfCheck: Schema.Boolean,
+  requireChanges: Schema.Boolean,
+  crossReview: Schema.Boolean,
+  verificationStatus: Schema.optional(Schema.Literals(["not-configured", "not-run"])),
+});
+export type CortexPlanTask = typeof CortexPlanTask.Type;
+
+export const CortexPlanPreview = Schema.Struct({
+  tasks: Schema.Array(CortexPlanTask),
+  completed: Schema.Array(Schema.String),
+  warnings: Schema.Array(Schema.String),
+  validationError: Schema.NullOr(Schema.String),
+  dependencyEligibleTaskKeys: Schema.optional(Schema.Array(Schema.String)),
+  // Older servers used this name for dependency eligibility, not execution readiness.
+  readyTaskKeys: Schema.optional(Schema.Array(Schema.String)),
+});
+export type CortexPlanPreview = typeof CortexPlanPreview.Type;
+
+export function cortexDependencyEligibleTaskKeys(
+  preview: CortexPlanPreview,
+): ReadonlyArray<string> | undefined {
+  return preview.validationError ? undefined : preview.dependencyEligibleTaskKeys;
+}
+
 export const ProjectReadFileResult = Schema.Struct({
   relativePath: Schema.NonEmptyString,
   contents: Schema.String,
@@ -453,6 +485,7 @@ export const ProjectReadFileResult = Schema.Struct({
   truncated: Schema.Boolean,
   // Omitted by older servers; false only for an absent optional file.
   exists: Schema.optional(Schema.Boolean),
+  cortexPlan: Schema.optional(CortexPlanPreview),
 });
 export type ProjectReadFileResult = typeof ProjectReadFileResult.Type;
 
