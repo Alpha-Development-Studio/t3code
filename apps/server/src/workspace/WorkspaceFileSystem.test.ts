@@ -15,6 +15,7 @@ import * as ServerConfig from "../config.ts";
 import { makeFakeWslHost } from "../testUtils/fakeWsl.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import { previewCortexPlan } from "./CortexPlan.ts";
 import * as KnownWorkspaces from "./KnownWorkspaces.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import * as WorkspaceFileSystem from "./WorkspaceFileSystem.ts";
@@ -218,6 +219,181 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
   });
 
   describe("readFile", () => {
+    it("does not claim eligibility for invalid or ambiguous Cortex plans", () => {
+      for (const text of [
+        "- [ ] A One\n- [ ] A Duplicate",
+        "- [x] A Done\n- [ ] A Reopened",
+        "- [x] A Done\n- [x] A Duplicate",
+        "- [ ] A :: missing title",
+        "- [ ] A Title ::",
+        "- [ ] A Title\n  selfcheck: maybe",
+        "- [ ] A Title\n  crossreview: true\n  cross-review: false",
+        "- [ ] A Title\n  deps: B\n  depends: C",
+        "- [ ] A Title\n  deps: B,",
+        "- [ ] A Title\n  verify:",
+        "- [ ] A Title\n  deps : B",
+        "- [ ] A Title\n  deps B",
+        "- [ ] A Title\n  DePs: B",
+        "- [ ] A Title\n  impact: 8",
+        "- [?] A Unknown\n- [ ] B Second",
+        "- [ ] A Title\n  deps: A",
+        "- [ ] A Title\n  deps: B\n- [ ] B Title\n  deps: A",
+        "- [ ] A Title\n<!-- unclosed",
+        "- [ ] A Title\n```\nunclosed",
+        "<!--\n- [x] A Example\n-->\n- [ ] B Title\n  deps: A",
+        "```md\n- [ ] A Example\n```\n- [ ] B Title",
+      ]) {
+        const preview = previewCortexPlan(text);
+        expect(preview.validationError, text).not.toBeNull();
+        expect(preview.dependencyEligibleTaskKeys, text).toBeUndefined();
+        expect(preview.readyTaskKeys, text).toBeUndefined();
+      }
+    });
+
+    it("reports only dependency eligibility, not execution readiness", () => {
+      const preview = previewCortexPlan(
+        [
+          "<!-- A plan note -->",
+          "```md",
+          "An example without plan syntax",
+          "```",
+          "- [x] DONE Completed",
+          "- [ ] A Eligible",
+          "  deps: DONE",
+          "  type: research",
+          "  crossreview: true",
+          "- [ ] B Missing",
+          "  deps: OMIT",
+          "- [ ] C Waiting",
+          "  deps: A",
+          "- [ ] D Research without explicit checks",
+          "  type: research",
+          "  deps: C",
+        ].join("\n"),
+      );
+      expect(preview.validationError).toBeNull();
+      expect(preview.dependencyEligibleTaskKeys).toEqual(["A"]);
+      expect(preview.readyTaskKeys).toBeUndefined();
+      expect(preview.warnings).toContain(
+        "B depends on OMIT, which is not an open task in this plan",
+      );
+      expect(preview.tasks.find((task) => task.key === "A")).toMatchObject({
+        taskType: "research",
+        crossReview: true,
+        verificationStatus: "not-run",
+      });
+      expect(preview.tasks.find((task) => task.key === "B")?.verificationStatus).toBe(
+        "not-configured",
+      );
+      expect(preview.tasks.find((task) => task.key === "D")?.verificationStatus).toBe("not-run");
+      expect(preview.completed).toEqual(["DONE"]);
+    });
+    it.effect("previews Cortex plan dependencies without changing the file", () =>
+      Effect.gen(function* () {
+        const files = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const cwd = yield* makeTempDir;
+        const contents =
+          "# Plan\r\n- [x] P0 Done\r\n- [ ] P1 First :: Do the work\r\n  deps: P2, missing\r\n  verify: npm test\r\n  impact: 5\r\n  selfcheck: yes\r\n  changes: true\r\n  crossreview: on\r\n- [ ] P2 Second\r\n  deps: P1\r\n- [ ] P2 Duplicate\r\n";
+        yield* writeTextFile(cwd, ".cortex/plan.md", contents);
+        const result = yield* files.readFile({ cwd, relativePath: ".cortex/plan.md" });
+        expect(result.contents).toBe(contents);
+        expect(result.cortexPlan).toEqual({
+          completed: ["P0"],
+          tasks: [
+            {
+              key: "P1",
+              title: "First",
+              prompt: "Do the work",
+              dependsOn: ["P2", "missing"],
+              verification: ["npm test"],
+              taskType: "coding",
+              impact: 5,
+              selfCheck: true,
+              requireChanges: true,
+              crossReview: true,
+              verificationStatus: "not-run",
+            },
+            {
+              key: "P2",
+              title: "Second",
+              prompt: "Second",
+              dependsOn: ["P1"],
+              verification: [],
+              taskType: "coding",
+              impact: 3,
+              selfCheck: false,
+              requireChanges: false,
+              crossReview: false,
+              verificationStatus: "not-configured",
+            },
+          ],
+          warnings: [
+            "Duplicate task key ignored: P2",
+            "P1 depends on missing, which is not an open task in this plan",
+          ],
+          validationError: "Dependency cycle includes P1.",
+        });
+        const fs = yield* FileSystem.FileSystem;
+        expect(yield* fs.readFileString(`${cwd}/.cortex/plan.md`)).toBe(contents);
+
+        yield* writeTextFile(cwd, ".cortex/plan.md", "# ".padEnd(65537, "x"));
+        const large = yield* files.readFile({ cwd, relativePath: ".cortex/plan.md" });
+        expect(large.truncated).toBe(false);
+        expect(large.cortexPlan).toBeUndefined();
+      }),
+    );
+
+    it.effect("previews dependency-eligible tasks in priority order without running them", () =>
+      Effect.gen(function* () {
+        const files = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const cwd = yield* makeTempDir;
+        const contents = [
+          "- [x] P0 Done",
+          "- [ ] P1 Ordinary",
+          "  impact: 4",
+          "- [ ] P2 Blocked by open task",
+          "  impact: 5",
+          "  deps: P1",
+          "- [ ] P3 Stronger",
+          "  impact: 4",
+          "  deps: P0",
+          "  verify: this-command-must-not-run",
+          "  selfcheck: true",
+          "- [ ] P4 Missing dependency",
+          "  deps: missing",
+          "- [ ] P5 Highest",
+          "  impact: 5",
+          "- [ ] P6 Same as P3",
+          "  impact: 4",
+          "  verify: this-command-must-not-run",
+          "  changes: true",
+          "- [ ] P7 Another task",
+          "- [ ] P8 Blocked by open task",
+          "  deps: P7",
+        ].join("\n");
+        yield* writeTextFile(cwd, ".cortex/plan.md", contents);
+        const result = yield* files.readFile({ cwd, relativePath: ".cortex/plan.md" });
+        expect(result.cortexPlan?.dependencyEligibleTaskKeys).toEqual([
+          "P5",
+          "P3",
+          "P6",
+          "P1",
+          "P7",
+        ]);
+        expect(result.cortexPlan?.tasks.find((task) => task.key === "P3")?.verificationStatus).toBe(
+          "not-run",
+        );
+        expect(result.cortexPlan?.tasks.find((task) => task.key === "P1")?.verificationStatus).toBe(
+          "not-configured",
+        );
+        expect(result.cortexPlan?.warnings).toContain(
+          "P4 depends on missing, which is not an open task in this plan",
+        );
+        const fs = yield* FileSystem.FileSystem;
+        expect(yield* fs.readFileString(`${cwd}/.cortex/plan.md`)).toBe(contents);
+      }),
+    );
+
     it.effect("reads UTF-8 files relative to the workspace root", () =>
       Effect.gen(function* () {
         const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
