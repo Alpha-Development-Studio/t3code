@@ -4,10 +4,17 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import { syncProjectSkills } from "./ProjectSkillSync.ts";
 
 const services = NodeServices.layer;
 const enabled = { T3_SYNC_PROJECT_SKILLS: "1" } as NodeJS.ProcessEnv;
+const permissionError = (method: string) =>
+  PlatformError.systemError({
+    _tag: "PermissionDenied",
+    module: "ProjectSkillSync.test",
+    method,
+  });
 
 const setup = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
@@ -205,6 +212,289 @@ it.live("updates a skill it owns and copies files beside SKILL.md", () =>
       assert.equal(
         yield* fs.readFileString(path.join(target, "references", "checklist.md")),
         "Checklist\n",
+      );
+    }).pipe(Effect.provide(services)),
+  ),
+);
+
+it.live("replaces a managed tree so files deleted from the source disappear", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { fs, path, cwd, writeSkill } = yield* setup;
+      yield* writeSkill("review", "First version.");
+      const source = path.join(cwd, ".agents", "skills", "review");
+      yield* fs.makeDirectory(path.join(source, "references"), { recursive: true });
+      yield* fs.writeFileString(path.join(source, "references", "old.md"), "Old\n");
+      yield* syncProjectSkills({ cwd, driver: "claudeAgent", environment: enabled });
+
+      yield* fs.remove(path.join(source, "references", "old.md"));
+      yield* fs.writeFileString(path.join(source, "references", "new.md"), "New\n");
+      yield* fs.writeFileString(
+        path.join(source, "SKILL.md"),
+        "---\nname: review\ndescription: review\n---\n\nSecond version.\n",
+      );
+
+      const report = yield* syncProjectSkills({
+        cwd,
+        driver: "claudeAgent",
+        environment: enabled,
+      });
+      const target = path.join(cwd, ".claude", "skills", "review");
+      assert.equal(report.status, "synced");
+      assert.deepEqual(report.conflicts, []);
+      assert.isFalse(yield* fs.exists(path.join(target, "references", "old.md")));
+      assert.equal(yield* fs.readFileString(path.join(target, "references", "new.md")), "New\n");
+      assert.include(yield* fs.readFileString(path.join(target, "SKILL.md")), "Second version.");
+    }).pipe(Effect.provide(services)),
+  ),
+);
+
+it.live("leaves a managed tree intact when a copy is interrupted", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { fs, path, cwd, writeSkill } = yield* setup;
+      yield* writeSkill("review", "First version.");
+      const source = path.join(cwd, ".agents", "skills", "review");
+      yield* fs.writeFileString(path.join(source, "notes.md"), "Notes\n");
+      yield* syncProjectSkills({ cwd, driver: "claudeAgent", environment: enabled });
+
+      const target = path.join(cwd, ".claude", "skills", "review");
+      const manifest = path.join(cwd, ".claude", "skills", ".t3-managed.json");
+      const previousSkill = yield* fs.readFileString(path.join(target, "SKILL.md"));
+      const previousManifest = yield* fs.readFileString(manifest);
+      yield* writeSkill("review", "Second version.");
+
+      let copies = 0;
+      const interruptedFs = {
+        ...fs,
+        copyFile: (fromPath: string, toPath: string) => {
+          copies++;
+          return copies === 2
+            ? Effect.fail(permissionError("copyFile"))
+            : fs.copyFile(fromPath, toPath);
+        },
+      };
+      const report = yield* syncProjectSkills({
+        cwd,
+        driver: "claudeAgent",
+        environment: enabled,
+      }).pipe(Effect.provideService(FileSystem.FileSystem, interruptedFs));
+
+      assert.equal(report.status, "failed");
+      assert.deepEqual(report.conflicts, []);
+      assert.equal(report.failures?.[0]?.operation, "copy");
+      assert.equal(report.failures?.[0]?.skill, "review");
+      assert.equal(yield* fs.readFileString(path.join(target, "SKILL.md")), previousSkill);
+      assert.equal(yield* fs.readFileString(manifest), previousManifest);
+      assert.deepEqual(
+        (yield* fs.readDirectory(path.dirname(target))).filter((entry) =>
+          entry.startsWith(".t3-sync-"),
+        ),
+        [],
+      );
+    }).pipe(Effect.provide(services)),
+  ),
+);
+
+it.live("aborts before changing copies when the managed manifest cannot be read", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { fs, path, cwd, writeSkill } = yield* setup;
+      yield* writeSkill("review", "First version.");
+      yield* syncProjectSkills({ cwd, driver: "claudeAgent", environment: enabled });
+
+      const target = path.join(cwd, ".claude", "skills", "review");
+      const targetRoot = path.join(cwd, ".claude", "skills");
+      const manifest = path.join(targetRoot, ".t3-managed.json");
+      const previousSkill = yield* fs.readFileString(path.join(target, "SKILL.md"));
+      const previousManifest = yield* fs.readFileString(manifest);
+      yield* writeSkill("review", "Second version.");
+
+      const unreadableManifestFs = {
+        ...fs,
+        readFileString: (filePath: string) =>
+          filePath === manifest
+            ? Effect.fail(permissionError("readFileString"))
+            : fs.readFileString(filePath),
+      };
+      const report = yield* syncProjectSkills({
+        cwd,
+        driver: "claudeAgent",
+        environment: enabled,
+      }).pipe(Effect.provideService(FileSystem.FileSystem, unreadableManifestFs));
+
+      assert.equal(report.status, "failed");
+      assert.deepEqual(report.synced, []);
+      assert.deepEqual(report.conflicts, []);
+      assert.equal(report.failures?.[0]?.operation, "manifest");
+      assert.equal(yield* fs.readFileString(path.join(target, "SKILL.md")), previousSkill);
+      assert.equal(yield* fs.readFileString(manifest), previousManifest);
+      assert.deepEqual(
+        (yield* fs.readDirectory(targetRoot)).filter((entry) => entry.startsWith(".t3-sync-")),
+        [],
+      );
+    }).pipe(Effect.provide(services)),
+  ),
+);
+
+it.live("recovers a swap interrupted after backup and before installing the staged copy", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { fs, path, cwd, writeSkill } = yield* setup;
+      yield* writeSkill("review", "First version.");
+      yield* syncProjectSkills({ cwd, driver: "claudeAgent", environment: enabled });
+
+      const targetRoot = path.join(cwd, ".claude", "skills");
+      const target = path.join(targetRoot, "review");
+      const manifest = path.join(targetRoot, ".t3-managed.json");
+      const previousManifest = yield* fs.readFileString(manifest);
+      const previousSkill = yield* fs.readFileString(path.join(target, "SKILL.md"));
+      yield* writeSkill("review", "Second version.");
+      yield* syncProjectSkills({ cwd, driver: "claudeAgent", environment: enabled });
+      const currentManifest = yield* fs.readFileString(manifest);
+      const stagedSkill = yield* fs.readFileString(path.join(target, "SKILL.md"));
+      const stagedDigest = JSON.parse(currentManifest).skills[0].digest as string;
+
+      // Model a crash after the old tree moved to previous and before next was installed:
+      // the destination is gone, the manifest is still old, and both trees remain in the transaction.
+      yield* fs.writeFileString(manifest, previousManifest);
+      const transaction = path.join(targetRoot, ".t3-sync-txn-crashed-backup");
+      const staged = path.join(transaction, "next");
+      const previous = path.join(transaction, "previous");
+      yield* fs.makeDirectory(transaction, { recursive: true });
+      yield* fs.rename(target, staged);
+      yield* fs.makeDirectory(previous, { recursive: true });
+      yield* fs.writeFileString(path.join(previous, "SKILL.md"), previousSkill);
+      yield* fs.writeFileString(
+        path.join(transaction, "journal.json"),
+        `${JSON.stringify({ version: 1, skill: "review", digest: stagedDigest })}\n`,
+      );
+
+      const report = yield* syncProjectSkills({
+        cwd,
+        driver: "claudeAgent",
+        environment: enabled,
+      });
+      assert.equal(report.status, "synced");
+      assert.deepEqual(report.conflicts, []);
+      assert.equal(yield* fs.readFileString(path.join(target, "SKILL.md")), stagedSkill);
+      assert.equal(yield* fs.readFileString(manifest), currentManifest);
+      assert.isFalse(yield* fs.exists(transaction));
+      assert.deepEqual(
+        (yield* fs.readDirectory(targetRoot)).filter((entry) => entry.startsWith(".t3-sync-")),
+        [],
+      );
+    }).pipe(Effect.provide(services)),
+  ),
+);
+
+it.live("adopts a published copy when a crash interrupted a swap after publication", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { fs, path, cwd, writeSkill } = yield* setup;
+      yield* writeSkill("review", "First version.");
+      yield* syncProjectSkills({ cwd, driver: "claudeAgent", environment: enabled });
+
+      const targetRoot = path.join(cwd, ".claude", "skills");
+      const target = path.join(targetRoot, "review");
+      const manifest = path.join(targetRoot, ".t3-managed.json");
+      const previousManifest = yield* fs.readFileString(manifest);
+      yield* writeSkill("review", "Second version.");
+      yield* syncProjectSkills({ cwd, driver: "claudeAgent", environment: enabled });
+      const currentManifest = yield* fs.readFileString(manifest);
+      const digest = JSON.parse(currentManifest).skills[0].digest as string;
+
+      // Put the old tracking data back to model a crash after publish but before the manifest write.
+      yield* fs.writeFileString(manifest, previousManifest);
+      const transaction = path.join(targetRoot, ".t3-sync-txn-crashed-publish");
+      yield* fs.makeDirectory(path.join(transaction, "previous"), { recursive: true });
+      yield* fs.writeFileString(
+        path.join(transaction, "journal.json"),
+        `${JSON.stringify({ version: 1, skill: "review", digest })}\n`,
+      );
+
+      const report = yield* syncProjectSkills({
+        cwd,
+        driver: "claudeAgent",
+        environment: enabled,
+      });
+      assert.equal(report.status, "synced");
+      assert.deepEqual(report.conflicts, []);
+      assert.include(yield* fs.readFileString(path.join(target, "SKILL.md")), "Second version.");
+      assert.equal(yield* fs.readFileString(manifest), currentManifest);
+      assert.isFalse(yield* fs.exists(transaction));
+    }).pipe(Effect.provide(services)),
+  ),
+);
+
+it.live("reports a manifest write failure instead of success", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { fs, cwd, writeSkill } = yield* setup;
+      yield* writeSkill("review", "First version.");
+      yield* syncProjectSkills({ cwd, driver: "claudeAgent", environment: enabled });
+      yield* writeSkill("review", "Second version.");
+
+      const failingManifestFs = {
+        ...fs,
+        rename: (fromPath: string, toPath: string) =>
+          toPath.endsWith(".t3-managed.json")
+            ? Effect.fail(permissionError("rename"))
+            : fs.rename(fromPath, toPath),
+      };
+      const report = yield* syncProjectSkills({
+        cwd,
+        driver: "claudeAgent",
+        environment: enabled,
+      }).pipe(Effect.provideService(FileSystem.FileSystem, failingManifestFs));
+
+      assert.equal(report.status, "failed");
+      assert.equal(report.failures?.[0]?.operation, "manifest");
+    }).pipe(Effect.provide(services)),
+  ),
+);
+
+it.live("serializes concurrent syncs for the same workspace", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { fs, path, cwd, writeSkill } = yield* setup;
+      yield* writeSkill("review", "First version.");
+      yield* fs.writeFileString(
+        path.join(cwd, ".agents", "skills", "review", "notes.md"),
+        "Notes\n",
+      );
+      const slowCopies = {
+        ...fs,
+        copyFile: (fromPath: string, toPath: string) =>
+          fs.copyFile(fromPath, toPath).pipe(Effect.andThen(Effect.yieldNow)),
+      };
+      const reports = yield* Effect.all(
+        [
+          syncProjectSkills({ cwd, driver: "claudeAgent", environment: enabled }),
+          syncProjectSkills({ cwd, driver: "claudeAgent", environment: enabled }),
+          syncProjectSkills({ cwd, driver: "claudeAgent", environment: enabled }),
+        ],
+        { concurrency: "unbounded" },
+      ).pipe(Effect.provideService(FileSystem.FileSystem, slowCopies));
+
+      for (const report of reports) {
+        assert.equal(report.status, "synced");
+        assert.deepEqual(report.conflicts, []);
+        assert.deepEqual(report.synced, ["review"]);
+      }
+      const target = path.join(cwd, ".claude", "skills");
+      assert.equal(yield* fs.readFileString(path.join(target, "review", "notes.md")), "Notes\n");
+      assert.deepEqual(
+        JSON.parse(yield* fs.readFileString(path.join(target, ".t3-managed.json"))).skills.map(
+          (skill: { readonly name: string }) => skill.name,
+        ),
+        ["review"],
+      );
+      assert.deepEqual(
+        (yield* fs.readDirectory(target)).filter(
+          (entry) => entry.startsWith(".t3-sync-") || entry.startsWith(".t3-sync-backup-"),
+        ),
+        [],
       );
     }).pipe(Effect.provide(services)),
   ),
