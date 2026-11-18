@@ -1,5 +1,6 @@
 import type {
   ServerProvider,
+  ServerProviderSkillSyncFailure,
   ServerProviderVersionAdvisory,
   ServerProviderCompatibilityAdvisory,
 } from "@t3tools/contracts";
@@ -129,12 +130,30 @@ export function getProviderSummary(
 export function getProviderSkillSyncSummary(provider: ServerProvider | undefined): {
   readonly issues: NonNullable<ServerProvider["skillSyncIssues"]>;
   readonly conflictCount: number;
+  readonly failureCount: number;
 } {
   const issues = provider?.skillSyncIssues ?? [];
   return {
     issues,
     conflictCount: issues.reduce((total, issue) => total + issue.conflicts.length, 0),
+    failureCount: issues.reduce((total, issue) => total + (issue.failures?.length ?? 0), 0),
   };
+}
+
+export function getProviderSkillSyncFailureLabel(
+  operation: ServerProviderSkillSyncFailure["operation"],
+  resolve: MessageResolver = m,
+): string {
+  switch (operation) {
+    case "manifest":
+      return resolve(msg("Manifest update failed"));
+    case "copy":
+      return resolve(msg("Skill copy failed"));
+    case "remove":
+      return resolve(msg("Skill removal failed"));
+    case "recovery":
+      return resolve(msg("Recovery failed"));
+  }
 }
 
 export function getProviderVersionLabel(version: string | null | undefined) {

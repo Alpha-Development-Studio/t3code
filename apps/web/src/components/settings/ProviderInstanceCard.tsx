@@ -81,6 +81,7 @@ import { getProviderRestartNotice } from "../ProviderUpdateLaunchNotification.lo
 import {
   getProviderVersionAdvisoryPresentation,
   PROVIDER_STATUS_STYLES,
+  getProviderSkillSyncFailureLabel,
   getProviderSkillSyncSummary,
   getProviderStatusKey,
   getProviderSummary,
@@ -1236,6 +1237,12 @@ export function ProviderInstanceCard({
                 </span>
               </span>
             ) : null}
+            {skillSync.failureCount > 0 ? (
+              <span className="mt-1 flex items-start gap-1.5 text-xs leading-normal text-destructive">
+                <AlertTriangleIcon aria-hidden className="mt-0.5 size-3.5 shrink-0" />
+                <span>{gt("Skill sync failed")}</span>
+              </span>
+            ) : null}
           </span>
         </div>
         <span className="pointer-events-none relative flex h-5 shrink-0 items-center gap-1 *:pointer-events-auto">
@@ -1315,20 +1322,48 @@ export function ProviderInstanceCard({
           {restartNotice}
         </p>
       ) : null}
-      {skillSync.issues.length > 0 ? (
+      {skillSync.issues.some((issue) => issue.conflicts.length > 0) ? (
         <div className="grid gap-1 text-xs leading-snug" role="status">
           <p className="font-medium text-warning">
             <T>Conflicting skill copies were left untouched</T>
           </p>
-          {skillSync.issues.map((issue) => (
-            <p key={issue.cwd} className="text-muted-foreground [overflow-wrap:anywhere]">
-              <span className="text-foreground">{issue.conflicts.join(", ")}</span>
-              {" · "}
-              <code>{issue.target}</code>
-            </p>
-          ))}
+          {skillSync.issues
+            .filter((issue) => issue.conflicts.length > 0)
+            .map((issue) => (
+              <p key={issue.cwd} className="text-muted-foreground [overflow-wrap:anywhere]">
+                <span className="text-foreground">{issue.conflicts.join(", ")}</span>
+                {" · "}
+                <code>{issue.target}</code>
+              </p>
+            ))}
           <p className="text-muted-foreground">
             <T>Delete a copy to let the next sync recreate it from the shared skill.</T>
+          </p>
+        </div>
+      ) : null}
+      {skillSync.failureCount > 0 ? (
+        <div className="grid gap-1 text-xs leading-snug" role="status">
+          <p className="font-medium text-destructive">
+            <T>Skill sync failed</T>
+          </p>
+          {skillSync.issues.flatMap((issue) =>
+            (issue.failures ?? []).map((failure) => (
+              <p
+                key={`${issue.cwd}-${failure.operation}-${failure.skill ?? ""}-${failure.message}`}
+                className="text-muted-foreground [overflow-wrap:anywhere]"
+              >
+                <span className="text-foreground">
+                  {getProviderSkillSyncFailureLabel(failure.operation, m)}
+                  {failure.skill ? ` · ${failure.skill}` : null}
+                </span>
+                {" · "}
+                <code>{issue.target}</code>
+                <span className="mt-0.5 block text-destructive/90">{failure.message}</span>
+              </p>
+            )),
+          )}
+          <p className="text-muted-foreground">
+            <T>Fix the error and retry; a successful sync clears this notice.</T>
           </p>
         </div>
       ) : null}

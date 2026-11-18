@@ -2,6 +2,7 @@ import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  getProviderSkillSyncFailureLabel,
   getProviderSkillSyncSummary,
   getProviderSummary,
   getProviderVersionAdvisoryPresentation,
@@ -60,11 +61,44 @@ describe("getProviderSkillSyncSummary", () => {
     expect(getProviderSkillSyncSummary({ ...provider, skillSyncIssues: issues })).toEqual({
       issues,
       conflictCount: 3,
+      failureCount: 0,
+    });
+  });
+
+  it("counts failures while preserving reported conflicts", () => {
+    const issues = [
+      {
+        cwd: "/project-a",
+        target: "/project-a/.claude/skills",
+        conflicts: ["review"],
+        failures: [
+          { operation: "manifest" as const, message: "PermissionDenied: rename" },
+          { operation: "copy" as const, skill: "review", message: "PermissionDenied: copyFile" },
+        ],
+      },
+    ];
+    expect(getProviderSkillSyncSummary({ ...provider, skillSyncIssues: issues })).toEqual({
+      issues,
+      conflictCount: 1,
+      failureCount: 2,
     });
   });
 
   it("is empty when no sync conflicts were reported", () => {
-    expect(getProviderSkillSyncSummary(provider)).toEqual({ issues: [], conflictCount: 0 });
+    expect(getProviderSkillSyncSummary(provider)).toEqual({
+      issues: [],
+      conflictCount: 0,
+      failureCount: 0,
+    });
+  });
+});
+
+describe("getProviderSkillSyncFailureLabel", () => {
+  it("labels manifest, copy, removal, and recovery failures", () => {
+    expect(getProviderSkillSyncFailureLabel("manifest")).toBe("Manifest update failed");
+    expect(getProviderSkillSyncFailureLabel("copy")).toBe("Skill copy failed");
+    expect(getProviderSkillSyncFailureLabel("remove")).toBe("Skill removal failed");
+    expect(getProviderSkillSyncFailureLabel("recovery")).toBe("Recovery failed");
   });
 });
 

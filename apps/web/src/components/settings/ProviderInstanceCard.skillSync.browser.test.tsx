@@ -80,12 +80,44 @@ const liveProvider: ServerProvider = {
   ],
 };
 
-function cardProps(mode: "list" | "editor"): ComponentProps<typeof ProviderInstanceCard> {
+const liveProviderWithFailures: ServerProvider = {
+  ...liveProvider,
+  skillSyncIssues: [
+    {
+      cwd: "/project-a",
+      target: "/project-a/.claude/skills",
+      conflicts: ["review"],
+      failures: [
+        {
+          operation: "copy",
+          skill: "review",
+          message: "PermissionDenied: copyFile",
+        },
+      ],
+    },
+    {
+      cwd: "/project-b",
+      target: "/project-b/.claude/skills",
+      conflicts: [],
+      failures: [
+        {
+          operation: "manifest",
+          message: "PermissionDenied: rename",
+        },
+      ],
+    },
+  ],
+};
+
+function cardProps(
+  mode: "list" | "editor",
+  provider: ServerProvider = liveProvider,
+): ComponentProps<typeof ProviderInstanceCard> {
   return {
     instanceId,
     instance,
     driverOption: undefined,
-    liveProvider,
+    liveProvider: provider,
     mode,
     onUpdate: vi.fn(async () => true),
     hiddenModels: [],
@@ -117,5 +149,32 @@ describe("ProviderInstanceCard skill sync issues", () => {
     await expect.element(screen.getByText("/project-a/.claude/skills")).toBeVisible();
     await expect.element(screen.getByText("infra")).toBeVisible();
     await expect.element(screen.getByText("/project-b/.claude/skills")).toBeVisible();
+  });
+
+  it("surfaces failed syncs in list mode without hiding conflicts", async () => {
+    await using screen = await render(
+      <ProviderInstanceCard {...cardProps("list", liveProviderWithFailures)} />,
+    );
+
+    await expect
+      .element(screen.getByText("1 conflicting skill copies left untouched"))
+      .toBeVisible();
+    await expect.element(screen.getByText("Skill sync failed")).toBeVisible();
+  });
+
+  it("shows manifest and copy failures in editor mode and keeps the conflicts", async () => {
+    await using screen = await render(
+      <ProviderInstanceCard {...cardProps("editor", liveProviderWithFailures)} />,
+    );
+
+    await expect
+      .element(screen.getByText("Conflicting skill copies were left untouched"))
+      .toBeVisible();
+    await expect.element(screen.getByText("review")).toBeVisible();
+    await expect.element(screen.getByText("Skill sync failed")).toBeVisible();
+    await expect.element(screen.getByText("Skill copy failed · review")).toBeVisible();
+    await expect.element(screen.getByText("Manifest update failed")).toBeVisible();
+    await expect.element(screen.getByText("PermissionDenied: copyFile")).toBeVisible();
+    await expect.element(screen.getByText("PermissionDenied: rename")).toBeVisible();
   });
 });
