@@ -17,12 +17,12 @@ import { PROJECT_SKILLS_DIRECTORY } from "./SkillCatalog.ts";
 export const PROJECT_SKILL_SYNC_ENV = "T3_SYNC_PROJECT_SKILLS";
 
 /** Where each harness looks for project skills that are not the shared `.agents/skills` folder. */
-export const PROJECT_SKILL_TARGETS: ReadonlyMap<string, string> = new Map([
+const PROJECT_SKILL_TARGETS: ReadonlyMap<string, string> = new Map([
   ["claudeAgent", ".claude/skills"],
   ["opencode", ".opencode/skills"],
 ]);
 
-export const isProjectSkillSyncEnabled = (environment: NodeJS.ProcessEnv): boolean =>
+const isProjectSkillSyncEnabled = (environment: NodeJS.ProcessEnv): boolean =>
   environment[PROJECT_SKILL_SYNC_ENV] === "1";
 
 const MANIFEST = ".t3-managed.json";
