@@ -127,11 +127,19 @@ export const ServerProviderSkill = Schema.Struct({
 });
 export type ServerProviderSkill = typeof ServerProviderSkill.Type;
 
-/** A provider-owned skill copy preserved because it conflicts with the shared catalog. */
+export const ServerProviderSkillSyncFailure = Schema.Struct({
+  operation: Schema.Literals(["copy", "remove", "manifest", "recovery"]),
+  skill: Schema.optionalKey(TrimmedNonEmptyString),
+  message: TrimmedNonEmptyString,
+});
+export type ServerProviderSkillSyncFailure = typeof ServerProviderSkillSyncFailure.Type;
+
+/** A skill sync issue grouped by workspace: preserved conflicts and/or the latest failures. */
 export const ServerProviderSkillSyncIssue = Schema.Struct({
   cwd: TrimmedNonEmptyString,
   target: TrimmedNonEmptyString,
   conflicts: Schema.Array(TrimmedNonEmptyString),
+  failures: Schema.optionalKey(Schema.Array(ServerProviderSkillSyncFailure)),
 });
 export type ServerProviderSkillSyncIssue = typeof ServerProviderSkillSyncIssue.Type;
 
@@ -283,7 +291,7 @@ export const ServerProvider = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
   skills: Schema.Array(ServerProviderSkill).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
-  /** Copies preserved by the last materialization sync because they conflict, grouped by workspace. */
+  /** Preserved conflicts and failures from the latest skill materialization attempt. */
   skillSyncIssues: Schema.optionalKey(Schema.Array(ServerProviderSkillSyncIssue)),
   workspaceSnapshots: Schema.optionalKey(Schema.Array(ServerProviderWorkspaceSnapshot)),
   /**

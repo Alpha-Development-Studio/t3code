@@ -865,6 +865,7 @@ export const layer: Layer.Layer<
           ),
         );
         // The scan may be older than this session start, so publish the fresh result too.
+        // Failures are published as well; the registry retains the last known conflicts.
         if (skillSync !== undefined) {
           const providerRegistry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
           if (Option.isSome(providerRegistry)) {

@@ -1155,7 +1155,7 @@ function makeLocalCommandHarness(input: {
     (_input: {
       readonly instanceId: ProviderInstanceId;
       readonly cwd: string;
-      readonly report: Pick<ProjectSkillSyncReport, "target" | "conflicts">;
+      readonly report: Pick<ProjectSkillSyncReport, "status" | "target" | "conflicts" | "failures">;
     }) => Effect.void,
   );
   const open = vi.fn(() =>
@@ -2287,6 +2287,50 @@ effectIt.effect("reports a conflict found while opening a session to provider st
       const recorded = harness.recordProjectSkillSync.mock.calls[0]?.[0];
       expect(recorded?.cwd).toBe(root);
       expect(recorded?.report.conflicts).toEqual(["review"]);
+      expect(recorded?.report.target?.replaceAll("\\", "/")).toBe(
+        providerSkills.replaceAll("\\", "/"),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  ),
+);
+
+effectIt.effect("reports a failed skill sync to provider status instead of only logging it", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-sync-failure-turn-" });
+      const shared = path.join(root, ".agents", "skills", "review");
+      yield* fileSystem.makeDirectory(shared, { recursive: true });
+      yield* fileSystem.writeFileString(
+        path.join(shared, "SKILL.md"),
+        "---\nname: review\ndescription: Shared review\n---\n\nCheck the diff twice.\n",
+      );
+      const providerSkills = path.join(root, ".claude", "skills");
+      // A directory at the manifest path makes the sync abort while reading its tracking data.
+      yield* fileSystem.makeDirectory(path.join(providerSkills, ".t3-managed.json"), {
+        recursive: true,
+      });
+      vi.stubEnv(PROJECT_SKILL_SYNC_ENV, "1");
+      yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        worktreePath: root,
+        fileSystem,
+        providerDriver: ProviderDriverKind.make("claudeAgent"),
+        loadsProjectSkills: false,
+        manualContinuation: true,
+        steeringRestart: true,
+        nativeResumeUnsupported: true,
+        sideChat: { contextRun: "delivered" },
+      });
+
+      yield* harness.start;
+
+      const recorded = harness.recordProjectSkillSync.mock.calls[0]?.[0];
+      expect(recorded?.cwd).toBe(root);
+      expect(recorded?.report.status).toBe("failed");
+      expect(recorded?.report.failures?.[0]?.operation).toBe("manifest");
       expect(recorded?.report.target?.replaceAll("\\", "/")).toBe(
         providerSkills.replaceAll("\\", "/"),
       );

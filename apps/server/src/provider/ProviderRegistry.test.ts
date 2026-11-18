@@ -1251,7 +1251,7 @@ it.layer(
         provider,
         "/project",
         scopedSnapshot,
-        { target, conflicts: ["review"] },
+        { status: "synced", target, conflicts: ["review"] },
       );
       assert.deepStrictEqual(conflict.skillSyncIssues, [
         { cwd: "/project", target, conflicts: ["review"] },
@@ -1261,18 +1261,43 @@ it.layer(
         conflict,
         "/other",
         scopedSnapshot,
-        { target: "/other/.opencode/skills", conflicts: ["deploy"] },
+        { status: "synced", target: "/other/.opencode/skills", conflicts: ["deploy"] },
       );
       assert.deepStrictEqual(otherProject.skillSyncIssues, [
         { cwd: "/project", target, conflicts: ["review"] },
         { cwd: "/other", target: "/other/.opencode/skills", conflicts: ["deploy"] },
       ]);
 
-      const cleared = ProviderRegistry.upsertProviderWorkspaceSnapshot(
+      const failed = ProviderRegistry.upsertProviderWorkspaceSnapshot(
         otherProject,
         "/project",
         scopedSnapshot,
-        { target, conflicts: [] },
+        {
+          status: "failed",
+          target,
+          conflicts: [],
+          failures: [{ operation: "copy", skill: "review", message: "PermissionDenied: copyFile" }],
+        },
+      );
+      assert.deepStrictEqual(failed.skillSyncIssues, [
+        { cwd: "/other", target: "/other/.opencode/skills", conflicts: ["deploy"] },
+        {
+          cwd: "/project",
+          target,
+          conflicts: ["review"],
+          failures: [{ operation: "copy", skill: "review", message: "PermissionDenied: copyFile" }],
+        },
+      ]);
+      assert.deepStrictEqual(
+        decodeServerProvider(encodeServerProvider(failed)).skillSyncIssues,
+        failed.skillSyncIssues,
+      );
+
+      const cleared = ProviderRegistry.upsertProviderWorkspaceSnapshot(
+        failed,
+        "/project",
+        scopedSnapshot,
+        { status: "synced", target, conflicts: [] },
       );
       assert.deepStrictEqual(cleared.skillSyncIssues, [
         { cwd: "/other", target: "/other/.opencode/skills", conflicts: ["deploy"] },
@@ -1282,9 +1307,38 @@ it.layer(
         conflict,
         "/project",
         scopedSnapshot,
-        { target, conflicts: [] },
+        { status: "synced", target, conflicts: [] },
       );
       assert.equal(clean.skillSyncIssues, undefined);
+
+      const failureOnlyTarget = "/fresh/.claude/skills";
+      const failureOnly = ProviderRegistry.upsertProviderWorkspaceSnapshot(
+        clean,
+        "/fresh",
+        scopedSnapshot,
+        {
+          status: "failed",
+          target: failureOnlyTarget,
+          conflicts: [],
+          failures: [{ operation: "manifest", message: "PermissionDenied: rename" }],
+        },
+      );
+      assert.deepStrictEqual(failureOnly.skillSyncIssues, [
+        {
+          cwd: "/fresh",
+          target: failureOnlyTarget,
+          conflicts: [],
+          failures: [{ operation: "manifest", message: "PermissionDenied: rename" }],
+        },
+      ]);
+
+      const recovered = ProviderRegistry.upsertProviderWorkspaceSnapshot(
+        failureOnly,
+        "/fresh",
+        scopedSnapshot,
+        { status: "synced", target: failureOnlyTarget, conflicts: [] },
+      );
+      assert.equal(recovered.skillSyncIssues, undefined);
 
       // A machine health refresh must not erase workspace-derived conflicts.
       const refreshed = ProviderRegistry.mergeProviderSnapshot(cleared, provider);

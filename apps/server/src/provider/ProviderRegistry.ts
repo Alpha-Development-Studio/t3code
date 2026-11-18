@@ -57,6 +57,11 @@ import type { ProviderSnapshotSource } from "./builtInProviderCatalog.ts";
 
 export type ProviderMaintenanceActionKind = "update";
 
+type ProjectSkillSyncStatus = Pick<
+  ProjectSkillSyncReport,
+  "status" | "target" | "conflicts" | "failures"
+>;
+
 export class ProviderRegistry extends Context.Service<
   ProviderRegistry,
   {
@@ -66,7 +71,7 @@ export class ProviderRegistry extends Context.Service<
     readonly recordProjectSkillSync: (input: {
       readonly instanceId: ProviderInstanceId;
       readonly cwd: string;
-      readonly report: Pick<ProjectSkillSyncReport, "target" | "conflicts">;
+      readonly report: ProjectSkillSyncStatus;
     }) => Effect.Effect<void>;
 
     readonly refresh: (
@@ -181,13 +186,28 @@ function dropProviderWorkspaceSnapshot(provider: ServerProvider, cwd: string): S
 function withProviderSkillSyncIssues(
   provider: ServerProvider,
   cwd: string,
-  skillSync: Pick<ProjectSkillSyncReport, "target" | "conflicts">,
+  skillSync: ProjectSkillSyncStatus,
 ): ServerProvider {
+  const previous = provider.skillSyncIssues?.find((issue) => issue.cwd === cwd);
+  // A failed attempt has no trustworthy new conflict set, so keep what users last saw.
+  const conflicts =
+    skillSync.status === "failed"
+      ? (previous?.conflicts ?? [...skillSync.conflicts])
+      : [...skillSync.conflicts];
+  const failures = [...(skillSync.failures ?? [])];
+  const target = skillSync.target ?? previous?.target;
+  const issue =
+    target !== undefined && (conflicts.length > 0 || failures.length > 0)
+      ? {
+          cwd,
+          target,
+          conflicts,
+          ...(failures.length === 0 ? {} : { failures }),
+        }
+      : undefined;
   const skillSyncIssues = [
-    ...(provider.skillSyncIssues ?? []).filter((issue) => issue.cwd !== cwd),
-    ...(skillSync.conflicts.length > 0 && skillSync.target !== undefined
-      ? [{ cwd, target: skillSync.target, conflicts: [...skillSync.conflicts] }]
-      : []),
+    ...(provider.skillSyncIssues ?? []).filter((candidate) => candidate.cwd !== cwd),
+    ...(issue === undefined ? [] : [issue]),
   ].slice(-MAX_WORKSPACE_SNAPSHOTS_PER_PROVIDER);
   const { skillSyncIssues: _previousSkillSyncIssues, ...providerBase } = provider;
   return {
@@ -200,7 +220,7 @@ export function upsertProviderWorkspaceSnapshot(
   provider: ServerProvider,
   cwd: string,
   scopedSnapshot: ProviderWorkspaceSnapshot,
-  skillSync?: Pick<ProjectSkillSyncReport, "target" | "conflicts"> | undefined,
+  skillSync?: ProjectSkillSyncStatus | undefined,
 ): ServerProvider {
   const previousSnapshot = provider.workspaceSnapshots?.find((snapshot) => snapshot.cwd === cwd);
   const optionDescriptors = scopedSnapshot.optionDescriptors ?? previousSnapshot?.optionDescriptors;
@@ -1130,7 +1150,7 @@ export const layer = Layer.effect(
       function* (input: {
         readonly instanceId: ProviderInstanceId;
         readonly cwd: string;
-        readonly report: Pick<ProjectSkillSyncReport, "target" | "conflicts">;
+        readonly report: ProjectSkillSyncStatus;
       }) {
         yield* updateProviders((providers) =>
           providers.map((provider) =>
@@ -1253,8 +1273,8 @@ export const layer = Layer.effect(
           ),
         ),
         // Scans fail on error; returned inventory remains valid even when provider health reports an error.
-        Effect.flatMap(({ scanBase, scopedSnapshot, skillSync }) =>
-          instanceRegistry.getInstance(input.instanceId).pipe(
+        Effect.flatMap(({ scanBase, scopedSnapshot, skillSync }) => {
+          return instanceRegistry.getInstance(input.instanceId).pipe(
             Effect.flatMap((currentInstance) => {
               if (currentInstance !== instance) return Ref.get(providersRef);
               return updateProviders((currentProviders) => {
@@ -1294,8 +1314,8 @@ export const layer = Layer.effect(
                 });
               });
             }),
-          ),
-        ),
+          );
+        }),
         Effect.ensuring(
           Ref.update(workspaceRefreshesRef, (refreshes) => {
             const current = refreshes.get(instance);
