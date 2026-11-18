@@ -18,7 +18,6 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { EnvironmentHttpApi, type RepositoryIdentity } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
-import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -131,8 +130,7 @@ import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
 import * as ProjectFaviconResolver from "./project/ProjectFaviconResolver.ts";
 import * as T3ProjectFileLoader from "./project/T3ProjectFileLoader.ts";
 import * as RepositoryIdentityResolver from "./project/RepositoryIdentityResolver.ts";
-import * as CortexExecutionStore from "./workspace/CortexExecutionStore.ts";
-import * as CortexWorktreeVerification from "./workspace/CortexWorktreeVerification.ts";
+import * as CortexExecutionRecovery from "./workspace/CortexExecutionRecovery.ts";
 import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
 import * as KnownWorkspaces from "./workspace/KnownWorkspaces.ts";
 import * as WorkspaceFileSystem from "./workspace/WorkspaceFileSystem.ts";
@@ -558,24 +556,7 @@ const layerWorkspace = Layer.mergeAll(
   layerWorkspaceFileSystem,
 );
 
-// Any approval or in-flight attempt from a previous process epoch is void; observe that at startup
-// instead of leaving a stale `running` row for the desktop client to trust.
-const layerCortexExecution = Layer.effectDiscard(
-  Effect.gen(function* () {
-    const store = yield* CortexExecutionStore.CortexExecutionStore;
-    const now = yield* DateTime.now;
-    const recovered = yield* store.recoverInterrupted(DateTime.formatIso(now));
-    if (recovered > 0) {
-      yield* Effect.logInfo("Cortex execution recovery marked interrupted attempts.", {
-        recovered,
-      });
-    }
-  }),
-).pipe(
-  Layer.provideMerge(
-    CortexExecutionStore.layer.pipe(Layer.provide(CortexWorktreeVerification.layer)),
-  ),
-);
+const layerCortexExecution = CortexExecutionRecovery.layer;
 
 const layerProjectFaviconResolver = ProjectFaviconResolver.layer.pipe(
   Layer.provide(WorkspacePaths.layer),
