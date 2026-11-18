@@ -98,6 +98,45 @@ it.live("never overwrites or prunes a copy listed only by a v1 manifest", () =>
   ),
 );
 
+it.live("refuses a manifest whose skill name escapes the target", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { fs, path, cwd, writeSkill } = yield* setup;
+      yield* writeSkill("review", "Shared version.");
+      yield* syncProjectSkills({ cwd, driver: "claudeAgent", environment: enabled });
+
+      const targetRoot = path.join(cwd, ".claude", "skills");
+      const target = path.join(targetRoot, "review");
+      const manifest = path.join(targetRoot, ".t3-managed.json");
+      const escaped = path.join(cwd, ".claude", "escaped");
+      const installed = yield* fs.readFileString(path.join(target, "SKILL.md"));
+      const digest = JSON.parse(yield* fs.readFileString(manifest)).skills[0].digest as string;
+
+      // `../escaped` resolves to this folder, outside the sync target, with a matching digest.
+      yield* fs.makeDirectory(escaped, { recursive: true });
+      yield* fs.writeFileString(path.join(escaped, "SKILL.md"), installed);
+      const unsafeManifest = `${JSON.stringify({
+        version: 2,
+        skills: [{ name: "../escaped", digest }],
+      })}\n`;
+      yield* fs.writeFileString(manifest, unsafeManifest);
+      yield* fs.remove(path.join(cwd, ".agents", "skills", "review"), { recursive: true });
+
+      const report = yield* syncProjectSkills({
+        cwd,
+        driver: "claudeAgent",
+        environment: enabled,
+      });
+
+      assert.equal(report.status, "failed");
+      assert.equal(report.failures?.[0]?.operation, "manifest");
+      assert.equal(yield* fs.readFileString(path.join(escaped, "SKILL.md")), installed);
+      assert.equal(yield* fs.readFileString(manifest), unsafeManifest);
+      assert.isTrue(yield* fs.exists(path.join(target, "SKILL.md")));
+    }).pipe(Effect.provide(services)),
+  ),
+);
+
 it.live("logs conflicting copies raised by a sync", () => {
   const messages: string[] = [];
   const logger = Logger.make(({ message }) => {

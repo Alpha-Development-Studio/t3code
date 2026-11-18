@@ -27,6 +27,21 @@ const isProjectSkillSyncEnabled = (environment: NodeJS.ProcessEnv): boolean =>
 
 const MANIFEST = ".t3-managed.json";
 
+/**
+ * A managed name must be one path segment. This also rejects names Windows would normalize into
+ * something else, such as trailing dots or spaces and drive/stream colons.
+ */
+const isSafeSkillName = (name: string): boolean =>
+  name !== "" &&
+  name !== "." &&
+  name !== ".." &&
+  !name.includes("/") &&
+  !name.includes("\\") &&
+  !name.includes("\0") &&
+  !name.includes(":") &&
+  !name.endsWith(".") &&
+  !name.endsWith(" ");
+
 const ManagedSkill = Schema.Struct({
   name: Schema.String,
   digest: Schema.String,
@@ -109,17 +124,22 @@ const readManifest = Effect.fnUntraced(function* (target: string) {
   const contents = yield* fs
     .readFileString(path.join(target, MANIFEST))
     .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
-  if (contents === undefined) return new Map<string, string>();
+  if (contents === undefined) return { managed: new Map<string, string>(), unsafe: false };
   // A hand-edited or older manifest is ignored rather than trusted for destructive writes. Its
   // copies therefore remain unowned and are treated as conflicts instead of being updated.
   return Option.match(decodeManifest(contents), {
-    onNone: () => new Map<string, string>(),
-    onSome: (manifest) =>
-      new Map(
-        manifest.skills
-          .filter((skill) => skill.name !== "")
-          .map((skill) => [skill.name, skill.digest] as const),
-      ),
+    onNone: () => ({ managed: new Map<string, string>(), unsafe: false }),
+    onSome: (manifest) => {
+      const managed = new Map<string, string>();
+      for (const skill of manifest.skills) {
+        if (skill.name === "") continue;
+        // Names that escape the target are never ones we wrote, so refuse the whole manifest
+        // instead of letting a hand-edited entry address a path outside it.
+        if (!isSafeSkillName(skill.name)) return { managed, unsafe: true };
+        managed.set(skill.name, skill.digest);
+      }
+      return { managed, unsafe: false };
+    },
   });
 });
 
@@ -303,10 +323,7 @@ const recoverTransactions = Effect.fnUntraced(function* (
     });
     if (
       journal === undefined ||
-      journal.skill.length === 0 ||
-      journal.skill === "." ||
-      journal.skill === ".." ||
-      journal.skill !== path.basename(journal.skill) ||
+      !isSafeSkillName(journal.skill) ||
       !/^[a-f0-9]{64}$/.test(journal.digest)
     ) {
       yield* fs.remove(transaction, { recursive: true, force: true }).pipe(Effect.ignore);
@@ -395,7 +412,14 @@ const syncProjectSkillsLocked = Effect.fn("syncProjectSkills.locked")(function* 
     // Without the previous tracking data we cannot tell a managed copy from a user edit.
     return { status: "failed", target, synced: [], conflicts: [], failures };
   }
-  const managed = managedResult.success;
+  if (managedResult.success.unsafe) {
+    failures.push({
+      operation: "manifest",
+      message: "The managed manifest contains a skill name outside the target folder.",
+    });
+    return { status: "failed", target, synced: [], conflicts: [], failures };
+  }
+  const managed = managedResult.success.managed;
   const recoveryFailed = yield* recoverTransactions(target, managed, failures);
   if (recoveryFailed) {
     return { status: "failed", target, synced: [], conflicts: [], failures };
