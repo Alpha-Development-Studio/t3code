@@ -1,5 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Logger from "effect/Logger";
@@ -331,6 +332,93 @@ it.live("leaves a managed tree intact when a copy is interrupted", () =>
         ),
         [],
       );
+    }).pipe(Effect.provide(services)),
+  ),
+);
+
+it.live.skipIf(!symlinksSupported)(
+  "rejects a symlink inside a skill and keeps the managed copy",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { fs, path, cwd, writeSkill } = yield* setup;
+        yield* writeSkill("review", "First version.");
+        yield* syncProjectSkills({ cwd, driver: "claudeAgent", environment: enabled });
+
+        const target = path.join(cwd, ".claude", "skills", "review");
+        const installed = yield* fs.readFileString(path.join(target, "SKILL.md"));
+        const outside = yield* fs.makeTempDirectoryScoped({ prefix: "skill-sync-outside-" });
+        const secret = path.join(outside, "secret.txt");
+        yield* fs.writeFileString(secret, "OUTSIDE SECRET\n");
+        const source = path.join(cwd, ".agents", "skills", "review");
+        yield* fs.writeFileString(
+          path.join(source, "SKILL.md"),
+          "---\nname: review\ndescription: review\n---\n\nSecond version.\n",
+        );
+        yield* fs.symlink(secret, path.join(source, "leak.txt"));
+
+        const report = yield* syncProjectSkills({
+          cwd,
+          driver: "claudeAgent",
+          environment: enabled,
+        });
+
+        assert.equal(report.status, "failed");
+        assert.equal(report.failures?.[0]?.operation, "copy");
+        assert.equal(report.failures?.[0]?.skill, "review");
+        assert.equal(yield* fs.readFileString(path.join(target, "SKILL.md")), installed);
+        assert.isFalse(yield* fs.exists(path.join(target, "leak.txt")));
+        assert.equal(yield* fs.readFileString(secret), "OUTSIDE SECRET\n");
+      }).pipe(Effect.provide(services)),
+    ),
+);
+
+it.live.skipIf(!symlinksSupported)(
+  "rejects a skill folder that is a symlink to an outside directory",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { fs, path, cwd } = yield* setup;
+        const outside = yield* fs.makeTempDirectoryScoped({ prefix: "skill-sync-outside-" });
+        yield* fs.writeFileString(
+          path.join(outside, "SKILL.md"),
+          "---\nname: review\ndescription: review\n---\n\nOutside.\n",
+        );
+        const sourceRoot = path.join(cwd, ".agents", "skills");
+        yield* fs.makeDirectory(sourceRoot, { recursive: true });
+        yield* fs.symlink(outside, path.join(sourceRoot, "review"));
+
+        const report = yield* syncProjectSkills({
+          cwd,
+          driver: "claudeAgent",
+          environment: enabled,
+        });
+
+        assert.equal(report.status, "failed");
+        assert.equal(report.failures?.[0]?.operation, "copy");
+        assert.isFalse(yield* fs.exists(path.join(cwd, ".claude", "skills", "review")));
+        assert.include(yield* fs.readFileString(path.join(outside, "SKILL.md")), "Outside.");
+      }).pipe(Effect.provide(services)),
+    ),
+);
+
+it.live.skipIf(!symlinksSupported)("rejects a directory symlink instead of walking it", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { fs, path, cwd, writeSkill } = yield* setup;
+      yield* writeSkill("review", "Check twice.");
+      const source = path.join(cwd, ".agents", "skills", "review");
+      yield* fs.symlink(source, path.join(source, "self"));
+
+      const report = yield* syncProjectSkills({
+        cwd,
+        driver: "claudeAgent",
+        environment: enabled,
+      });
+
+      assert.equal(report.status, "failed");
+      assert.equal(report.failures?.[0]?.operation, "copy");
+      assert.isFalse(yield* fs.exists(path.join(cwd, ".claude", "skills", "review")));
     }).pipe(Effect.provide(services)),
   ),
 );

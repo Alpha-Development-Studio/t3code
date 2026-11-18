@@ -6,7 +6,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Semaphore from "effect/Semaphore";
-import type { PlatformError } from "effect/PlatformError";
+import { badArgument, type PlatformError } from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import { PROJECT_SKILLS_DIRECTORY } from "./SkillCatalog.ts";
 
@@ -177,6 +177,18 @@ const writeJournal = Effect.fnUntraced(function* (
   );
 });
 
+/**
+ * Symlinks and special files are rejected rather than followed: a skill must not pull in content
+ * from outside its folder, and a link cycle must not be able to hang the walk.
+ */
+const unsupportedTreeEntry = (method: "copyTree" | "treeDigest"): PlatformError =>
+  badArgument({
+    module: "ProjectSkillSync",
+    method,
+    description:
+      "Skill trees may contain only regular files and directories; symbolic links and special files are not supported.",
+  });
+
 /** A deterministic digest of every file and directory a copied skill contains. */
 const treeDigest = Effect.fnUntraced(function* (
   root: string,
@@ -184,6 +196,9 @@ const treeDigest = Effect.fnUntraced(function* (
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const hash = NodeCrypto.createHash("sha256");
+  if ((yield* fs.lstat(root)).type !== "Directory") {
+    return yield* unsupportedTreeEntry("treeDigest");
+  }
   const visit = Effect.fnUntraced(function* (
     directory: string,
     relative: string,
@@ -191,7 +206,7 @@ const treeDigest = Effect.fnUntraced(function* (
     for (const entry of [...(yield* fs.readDirectory(directory))].sort()) {
       const source = path.join(directory, entry);
       const child = relative === "" ? entry : `${relative}/${entry}`;
-      const stat = yield* fs.stat(source);
+      const stat = yield* fs.lstat(source);
       if (stat.type === "Directory") {
         hash.update(`D\0${child}\0`);
         yield* visit(source, child);
@@ -199,6 +214,8 @@ const treeDigest = Effect.fnUntraced(function* (
         const bytes = yield* fs.readFile(source);
         hash.update(`F\0${child}\0${bytes.byteLength}\0`);
         hash.update(bytes);
+      } else {
+        return yield* unsupportedTreeEntry("treeDigest");
       }
     }
   });
@@ -213,13 +230,17 @@ const copyTree = Effect.fnUntraced(function* (
 ): Effect.fn.Return<void, PlatformError, FileSystem.FileSystem | Path.Path> {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  if ((yield* fs.lstat(from)).type !== "Directory") {
+    return yield* unsupportedTreeEntry("copyTree");
+  }
   yield* fs.makeDirectory(to, { recursive: true });
   for (const entry of yield* fs.readDirectory(from)) {
     const source = path.join(from, entry);
     const destination = path.join(to, entry);
-    const stat = yield* fs.stat(source);
+    const stat = yield* fs.lstat(source);
     if (stat.type === "Directory") yield* copyTree(source, destination);
     else if (stat.type === "File") yield* fs.copyFile(source, destination);
+    else return yield* unsupportedTreeEntry("copyTree");
   }
 });
 
