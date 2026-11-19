@@ -78,6 +78,26 @@ describe("Cortex execution RPC", () => {
     };
 
     expect(roundTrip(CortexExecutionAttemptSummary, attempt)).toEqual(attempt);
+    const ended = {
+      ...attempt,
+      status: "blocked" as const,
+      endReason: "turn_failed" as const,
+      verification: {
+        state: "failed" as const,
+        failed: ["command:1"],
+        unavailable: ["secrets"],
+        commandFailures: [
+          {
+            check: "command:1",
+            command: "pnpm test",
+            exitCode: 1,
+            timedOut: false,
+            output: "1 failing",
+          },
+        ],
+      },
+    };
+    expect(roundTrip(CortexExecutionAttemptSummary, ended)).toEqual(ended);
     expect(roundTrip(ProjectCortexExecutionsInput, { projectId }).projectId).toBe(projectId);
     expect(
       roundTrip(ProjectCortexApproveExecutionInput, { projectId, attemptId: "attempt-1" }),

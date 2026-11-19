@@ -263,6 +263,8 @@ import {
 import {
   ProjectCortexApproveExecutionInput,
   ProjectCortexApproveExecutionResult,
+  ProjectCortexCancelExecutionInput,
+  ProjectCortexCancelExecutionResult,
   ProjectCortexCreateExecutionInput,
   ProjectCortexCreateExecutionResult,
   ProjectCortexExecutionError,
@@ -455,6 +457,7 @@ export const WS_METHODS = {
   projectsCortexApproveExecution: "projects.cortexApproveExecution",
   projectsCortexCreateExecution: "projects.cortexCreateExecution",
   projectsCortexStartExecution: "projects.cortexStartExecution",
+  projectsCortexCancelExecution: "projects.cortexCancelExecution",
   projectsSearchContents: "projects.searchContents",
   projectsSearchEntries: "projects.searchEntries",
   projectsWriteFile: "projects.writeFile",
@@ -1574,6 +1577,12 @@ const WsProjectsCortexStartExecutionRpc = Rpc.make(WS_METHODS.projectsCortexStar
   error: Schema.Union([ProjectCortexExecutionError, EnvironmentAuthorizationError]),
 });
 
+const WsProjectsCortexCancelExecutionRpc = Rpc.make(WS_METHODS.projectsCortexCancelExecution, {
+  payload: ProjectCortexCancelExecutionInput,
+  success: ProjectCortexCancelExecutionResult,
+  error: Schema.Union([ProjectCortexExecutionError, EnvironmentAuthorizationError]),
+});
+
 const WsProjectsWriteFileRpc = Rpc.make(WS_METHODS.projectsWriteFile, {
   payload: ProjectWriteFileInput,
   success: ProjectWriteFileResult,
@@ -2424,6 +2433,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsProjectsCortexApproveExecutionRpc,
   WsProjectsCortexCreateExecutionRpc,
   WsProjectsCortexStartExecutionRpc,
+  WsProjectsCortexCancelExecutionRpc,
   WsProjectsSearchContentsRpc,
   WsProjectsSearchEntriesRpc,
   WsProjectsEnsureScratchRpc,

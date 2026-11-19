@@ -501,6 +501,34 @@ export const CortexExecutionStatus = Schema.Literals([
 ]);
 export type CortexExecutionStatus = typeof CortexExecutionStatus.Type;
 
+export const CortexExecutionEndReason = Schema.Literals([
+  "timed_out",
+  "turn_failed",
+  "supervision_error",
+  "server_restart",
+  "cancelled",
+]);
+export type CortexExecutionEndReason = typeof CortexExecutionEndReason.Type;
+
+export const CortexExecutionCommandFailure = Schema.Struct({
+  // The check name the verdict reports, for example "command:2".
+  check: Schema.String,
+  command: Schema.String,
+  exitCode: Schema.NullOr(Schema.Number),
+  timedOut: Schema.Boolean,
+  // A bounded excerpt of the command's stderr, or its stdout when stderr is empty.
+  output: Schema.String,
+});
+export type CortexExecutionCommandFailure = typeof CortexExecutionCommandFailure.Type;
+
+export const CortexExecutionVerification = Schema.Struct({
+  state: Schema.Literals(["passed", "failed", "unavailable"]),
+  failed: Schema.Array(Schema.String),
+  unavailable: Schema.Array(Schema.String),
+  commandFailures: Schema.optional(Schema.Array(CortexExecutionCommandFailure)),
+});
+export type CortexExecutionVerification = typeof CortexExecutionVerification.Type;
+
 export const CortexExecutionAttemptSummary = Schema.Struct({
   attemptId: TrimmedNonEmptyString,
   taskKey: TrimmedNonEmptyString,
@@ -511,6 +539,10 @@ export const CortexExecutionAttemptSummary = Schema.Struct({
   approvalAt: Schema.NullOr(Schema.String),
   createdAt: Schema.String,
   updatedAt: Schema.String,
+  // Omitted while the attempt has not ended and by older servers; `cancelled` is defined for the
+  // cancel action, which does not exist yet.
+  endReason: Schema.optional(CortexExecutionEndReason),
+  verification: Schema.optional(CortexExecutionVerification),
 });
 export type CortexExecutionAttemptSummary = typeof CortexExecutionAttemptSummary.Type;
 
@@ -557,6 +589,17 @@ export const ProjectCortexStartExecutionResult = Schema.Struct({
   attempt: CortexExecutionAttemptSummary,
 });
 export type ProjectCortexStartExecutionResult = typeof ProjectCortexStartExecutionResult.Type;
+
+export const ProjectCortexCancelExecutionInput = Schema.Struct({
+  projectId: ProjectId,
+  attemptId: TrimmedNonEmptyString,
+});
+export type ProjectCortexCancelExecutionInput = typeof ProjectCortexCancelExecutionInput.Type;
+
+export const ProjectCortexCancelExecutionResult = Schema.Struct({
+  attempt: CortexExecutionAttemptSummary,
+});
+export type ProjectCortexCancelExecutionResult = typeof ProjectCortexCancelExecutionResult.Type;
 
 export class ProjectCortexExecutionError extends Schema.TaggedError<ProjectCortexExecutionError>()(
   "ProjectCortexExecutionError",
