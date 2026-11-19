@@ -1,9 +1,18 @@
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId, type CortexExecutionAttemptSummary } from "@t3tools/contracts";
 import { expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
 const persisted = vi.hoisted(() => ({ title: "" }));
 const openMenu = vi.hoisted(() => vi.fn());
+const cortex = vi.hoisted(() => ({ attempts: [] as CortexExecutionAttemptSummary[] }));
+vi.mock(import("../files/projectFilesQueryState"), () => ({
+  useProjectCortexExecutionsQuery: () => ({
+    attempts: cortex.attempts,
+    error: null,
+    isPending: false,
+    refresh: () => {},
+  }),
+}));
 vi.mock(import("../../state/session"), async (importOriginal) => ({
   ...(await importOriginal()),
   useEnvironmentScope: () => true,
@@ -22,6 +31,7 @@ vi.mock(import("~/hooks/useThreadActionMenu"), () => ({
 }));
 
 import { render, stubGlobal } from "../../../test/render";
+import { useRightPanelStore } from "../../rightPanelStore";
 import { ChatHeader } from "./ChatHeader";
 
 function header(title: string) {
@@ -42,6 +52,37 @@ function header(title: string) {
     </>
   );
 }
+
+it("links attempts awaiting approval into the plan preview", async () => {
+  cortex.attempts = [
+    {
+      attemptId: "attempt-1",
+      taskKey: "P1",
+      status: "awaiting_approval",
+      threadId: null,
+      worktreePath: null,
+      approvalBy: null,
+      approvalAt: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    },
+  ];
+  const openFile = vi.spyOn(useRightPanelStore.getState(), "openFile").mockImplementation(() => {});
+
+  try {
+    await using screen = await render(header("New thread"));
+    const badge = screen.getByRole("button", { name: "1 Cortex approval" });
+    await expect.element(badge).toBeVisible();
+    await badge.click();
+
+    expect(openFile).toHaveBeenCalledWith(
+      { environmentId: EnvironmentId.make("environment"), threadId: ThreadId.make("thread") },
+      ".cortex/plan.md",
+    );
+  } finally {
+    cortex.attempts = [];
+  }
+});
 
 it.each(["blur", "Enter"] as const)(
   "preserves a concurrent title update when an untouched rename ends with %s",

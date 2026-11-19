@@ -5,6 +5,8 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { useProjectCortexExecutionsQuery } from "../files/projectFilesQueryState";
+import { useRightPanelStore } from "../../rightPanelStore";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   isAtomCommandInterrupted,
@@ -91,6 +93,22 @@ export const ChatHeader = memo(function ChatHeader({
   const breadcrumbContainerRef = useRef<HTMLDivElement>(null);
   const [collapseParentTitle, setCollapseParentTitle] = useState(false);
   const activeThreadRef = scopeThreadRef(activeThreadEnvironmentId, activeThreadId);
+  // Attempts awaiting approval are otherwise visible only inside the plan file preview.
+  const cortexExecutions = useProjectCortexExecutionsQuery(
+    activeThreadEnvironmentId,
+    activeProject?.isScratch ? undefined : activeProject?.id,
+    activeProject !== null && !activeProject.isScratch,
+  );
+  const awaitingCortexApprovals = cortexExecutions.attempts.filter(
+    (attempt) => attempt.status === "awaiting_approval",
+  ).length;
+  // Approvals are created by the server, so a mounted header polls to keep the badge honest.
+  const refreshCortexExecutions = cortexExecutions.refresh;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- polls server-created approvals while the header stays mounted
+  useEffect(() => {
+    const timer = window.setInterval(refreshCortexExecutions, 20_000);
+    return () => window.clearInterval(timer);
+  }, [refreshCortexExecutions]);
   const canOperateThread = useEnvironmentScope(
     activeThreadEnvironmentId,
     AuthOrchestrationOperateScope,
@@ -412,6 +430,19 @@ export const ChatHeader = memo(function ChatHeader({
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>
       {isServerThread ? <GuestShareIndicator threadRef={activeThreadRef} /> : null}
+      {awaitingCortexApprovals > 0 ? (
+        <button
+          type="button"
+          className="shrink-0"
+          onClick={() => useRightPanelStore.getState().openFile(activeThreadRef, ".cortex/plan.md")}
+        >
+          <Badge variant="info" size="sm">
+            {gt("{count, plural, one {# Cortex approval} other {# Cortex approvals}}", {
+              count: awaitingCortexApprovals,
+            })}
+          </Badge>
+        </button>
+      ) : null}
     </div>
   );
 });
