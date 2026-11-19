@@ -8,8 +8,10 @@ import {
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Ref from "effect/Ref";
 
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as CortexExecutionStore from "./CortexExecutionStore.ts";
@@ -56,12 +58,24 @@ export class CortexAttemptSupervisor extends Context.Service<
   {
     /** Runs the approved attempt's turn and moves it into verification when the turn completes. */
     readonly supervise: (input: CortexAttemptSupervisorInput) => Effect.Effect<void>;
+    /** Stops the attempt's verification run, interrupting any check process still executing. */
+    readonly cancel: (attemptId: string) => Effect.Effect<void>;
   }
 >()("t3/workspace/CortexAttemptSupervisor") {}
 
 const make = Effect.gen(function* () {
   const store = yield* CortexExecutionStore.CortexExecutionStore;
   const threads = yield* ThreadManagementService.ThreadManagementService;
+  // A cancel request reaches the supervisor through this signal so verification's effect tree,
+  // including the spawned check process, is interrupted rather than left running.
+  const stops = yield* Ref.make<Map<string, Deferred.Deferred<void>>>(new Map());
+
+  const cancel: CortexAttemptSupervisor["Service"]["cancel"] = Effect.fn(
+    "CortexAttemptSupervisor.cancel",
+  )(function* (attemptId) {
+    const stop = (yield* Ref.get(stops)).get(attemptId);
+    if (stop !== undefined) yield* Deferred.succeed(stop, undefined);
+  });
 
   const interrupt = (attemptId: string, reason: CortexExecutionEndReason) =>
     DateTime.now.pipe(
@@ -112,34 +126,50 @@ const make = Effect.gen(function* () {
         return;
       }
 
-      const startedAt = yield* DateTime.now;
-      yield* store.beginVerification({
-        attemptId: input.attemptId,
-        at: DateTime.formatIso(startedAt),
-      });
+      const stop = yield* Deferred.make<void>();
+      yield* Ref.update(stops, (current) => new Map(current).set(input.attemptId, stop));
 
-      // The self-check judges the turn's own claims, read back from the thread projection: a
-      // client never supplies what verification is graded against.
-      const selfCheckOutput = yield* threads.getThreadProjection(input.threadId).pipe(
-        Effect.map((projection) => {
-          const text = projection.messages
-            .filter(
-              (message) => message.role === "assistant" && message.runId === dispatched.run.id,
-            )
-            .map((message) => message.text)
-            .join("\n\n")
-            .trim();
-          return text === "" ? null : text;
-        }),
-        Effect.orElseSucceed(() => null),
+      yield* Effect.gen(function* () {
+        const startedAt = yield* DateTime.now;
+        yield* store.beginVerification({
+          attemptId: input.attemptId,
+          at: DateTime.formatIso(startedAt),
+        });
+
+        // The self-check judges the turn's own claims, read back from the thread projection: a
+        // client never supplies what verification is graded against.
+        const selfCheckOutput = yield* threads.getThreadProjection(input.threadId).pipe(
+          Effect.map((projection) => {
+            const text = projection.messages
+              .filter(
+                (message) => message.role === "assistant" && message.runId === dispatched.run.id,
+              )
+              .map((message) => message.text)
+              .join("\n\n")
+              .trim();
+            return text === "" ? null : text;
+          }),
+          Effect.orElseSucceed(() => null),
+        );
+
+        const finishedAt = yield* DateTime.now;
+        yield* store.finishVerification({
+          attemptId: input.attemptId,
+          at: DateTime.formatIso(finishedAt),
+          ...(selfCheckOutput === null ? {} : { selfCheckOutput }),
+        });
+      }).pipe(
+        // Cancellation wins over whichever verification step is running, and interrupting this
+        // effect closes the check's child process.
+        Effect.raceFirst(Deferred.await(stop)),
+        Effect.ensuring(
+          Ref.update(stops, (current) => {
+            const next = new Map(current);
+            next.delete(input.attemptId);
+            return next;
+          }),
+        ),
       );
-
-      const finishedAt = yield* DateTime.now;
-      yield* store.finishVerification({
-        attemptId: input.attemptId,
-        at: DateTime.formatIso(finishedAt),
-        ...(selfCheckOutput === null ? {} : { selfCheckOutput }),
-      });
     }).pipe(
       Effect.catchCause((cause) =>
         Effect.gen(function* () {
@@ -153,7 +183,7 @@ const make = Effect.gen(function* () {
     );
   });
 
-  return CortexAttemptSupervisor.of({ supervise });
+  return CortexAttemptSupervisor.of({ supervise, cancel });
 });
 
 export const layer = Layer.effect(CortexAttemptSupervisor, make);

@@ -6,7 +6,9 @@ import {
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 
@@ -341,6 +343,67 @@ it.live("records a supervision failure separately from a turn failure", () =>
         const row = yield* store.get(attemptId);
         assert.equal(row?.status, "interrupted");
         assert.equal(row?.end_reason, "supervision_error");
+      }).pipe(Effect.provide(layer));
+    }),
+  ),
+);
+
+it.live("interrupts running verification when the attempt is cancelled", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>();
+      const interrupted = yield* Deferred.make<void>();
+      const threadLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
+        sendToThread: () =>
+          Effect.succeed({
+            run: { id: runId, status: "running" },
+          } as unknown as ThreadManagementService.ThreadManagementSendResult),
+        waitForThread: () => Effect.succeed(completedWait),
+        getThreadProjection: () => Effect.succeed(projection),
+      });
+      // The check never finishes on its own: only cancellation can end verification here.
+      const blockingVerifier = Layer.mock(CortexWorktreeVerification.CortexWorktreeVerification)({
+        capture: ({ projectRoot, worktreeRoot }) =>
+          Effect.succeed({
+            projectRoot,
+            worktreeRoot,
+            commonGitDirectory: "/repo/.git",
+            projectGitDirectory: "/repo/.git",
+            worktreeGitDirectory: "/repo/.git/worktrees/supervisor",
+            head,
+          }),
+        observe: () => Effect.succeed({ head, changedPaths: [], digest: "" }),
+        inspect: () =>
+          Deferred.succeed(started, undefined).pipe(
+            Effect.andThen(Effect.never),
+            Effect.onInterrupt(() => Deferred.succeed(interrupted, undefined)),
+          ),
+      });
+      const layer = CortexAttemptSupervisor.layer.pipe(
+        Layer.provideMerge(CortexExecutionStore.layer.pipe(Layer.provide(blockingVerifier))),
+        Layer.provideMerge(Sqlite.layerMemory),
+        Layer.provide(threadLayer),
+        Layer.provide(NodeServices.layer),
+      );
+
+      yield* Effect.gen(function* () {
+        const store = yield* CortexExecutionStore.CortexExecutionStore;
+        const supervisor = yield* CortexAttemptSupervisor.CortexAttemptSupervisor;
+        yield* startAttempt(store);
+
+        const supervised = yield* supervisor
+          .supervise({ projectId, attemptId, threadId, completedDependencies: [] })
+          .pipe(Effect.forkScoped);
+        yield* Deferred.await(started);
+        yield* store.interrupt({ attemptId, at, reason: "cancelled" });
+        yield* supervisor.cancel(attemptId);
+        yield* Fiber.join(supervised);
+
+        // The verification effect was interrupted instead of running to completion.
+        yield* Deferred.await(interrupted);
+        const row = yield* store.get(attemptId);
+        assert.equal(row?.status, "interrupted");
+        assert.equal(row?.end_reason, "cancelled");
       }).pipe(Effect.provide(layer));
     }),
   ),

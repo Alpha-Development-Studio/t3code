@@ -120,6 +120,7 @@ const worktreeVerificationLayer = Layer.mock(CortexWorktreeVerification.CortexWo
 
 const supervisorLayer = Layer.mock(CortexAttemptSupervisor.CortexAttemptSupervisor)({
   supervise: () => Effect.void,
+  cancel: () => Effect.void,
 });
 const storeLayer = CortexExecutionStore.layer.pipe(Layer.provide(worktreeVerificationLayer));
 const makeLayer = (
@@ -209,6 +210,44 @@ it.live("lists and approves attempts within one project only", () =>
 
       assert.deepEqual(yield* executions.list(ProjectId.make("project:missing")), []);
       assert.equal((yield* store.get("b-1"))?.status, "awaiting_approval");
+    }).pipe(Effect.provide(layer)),
+  ),
+);
+
+it.live("rejects an awaiting attempt through the decision path", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const store = yield* CortexExecutionStore.CortexExecutionStore;
+      const executions = yield* CortexExecutions.CortexExecutions;
+
+      yield* store.create({
+        attemptId: "r-1",
+        projectId: projectA,
+        task,
+        at: "2026-01-01T00:00:00.000Z",
+      });
+
+      const rejected = yield* executions.approve({
+        projectId: projectA,
+        attemptId: "r-1",
+        actor: "owner",
+        approved: false,
+        at: "2026-01-01T00:06:00.000Z",
+      });
+      assert.equal(rejected.status, "rejected");
+      assert.equal(rejected.approvalBy, "owner");
+      assert.equal(rejected.approvalAt, "2026-01-01T00:06:00.000Z");
+      assert.equal((yield* store.get("r-1"))?.status, "rejected");
+
+      const decidedAgain = yield* Effect.exit(
+        executions.approve({
+          projectId: projectA,
+          attemptId: "r-1",
+          actor: "owner",
+          at: "2026-01-01T00:07:00.000Z",
+        }),
+      );
+      assert.isTrue(Exit.isFailure(decidedAgain));
     }).pipe(Effect.provide(layer)),
   ),
 );
@@ -580,7 +619,13 @@ it.live("cancels a verifying attempt without running its turn again", () =>
         interruptThread: (input) =>
           Ref.set(interrupted, input).pipe(Effect.as({ type: "no_active_run" as const })),
       });
-      const testLayer = makeLayer(supervisorLayer, workspaceFileSystemLayer, threadLayer);
+      const cancelledVerifications = yield* Ref.make<ReadonlyArray<string>>([]);
+      const cancelSupervisorLayer = Layer.mock(CortexAttemptSupervisor.CortexAttemptSupervisor)({
+        supervise: () => Effect.void,
+        cancel: (cancelledAttemptId) =>
+          Ref.update(cancelledVerifications, (ids) => [...ids, cancelledAttemptId]),
+      });
+      const testLayer = makeLayer(cancelSupervisorLayer, workspaceFileSystemLayer, threadLayer);
 
       yield* Effect.gen(function* () {
         const store = yield* CortexExecutionStore.CortexExecutionStore;
@@ -617,6 +662,7 @@ it.live("cancels a verifying attempt without running its turn again", () =>
         });
         assert.equal(cancelled.endReason, "cancelled");
         assert.equal((yield* Ref.get(interrupted))?.threadId, threadId);
+        assert.deepEqual(yield* Ref.get(cancelledVerifications), ["cancel-verifying"]);
       }).pipe(Effect.provide(testLayer));
     }),
   ),

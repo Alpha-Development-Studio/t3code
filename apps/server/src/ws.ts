@@ -3035,6 +3035,7 @@ export const layerWsRpc = (
                   projectId: input.projectId,
                   attemptId: input.attemptId,
                   actor: currentSession.subject,
+                  approved: input.approved ?? true,
                   at: DateTime.formatIso(now),
                 })
                 .pipe(Effect.map((attempt) => ({ attempt }))),

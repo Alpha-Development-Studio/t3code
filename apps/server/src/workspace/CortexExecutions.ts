@@ -100,6 +100,8 @@ export class CortexExecutions extends Context.Service<
       readonly attemptId: string;
       readonly actor: string;
       readonly at: string;
+      /** Omitted means approve; false records a rejection through the same decision path. */
+      readonly approved?: boolean;
     }) => Effect.Effect<CortexExecutionAttemptSummary, ProjectCortexExecutionError>;
     readonly create: (input: {
       readonly projectId: ProjectId;
@@ -186,7 +188,7 @@ const make = Effect.gen(function* () {
         .decide({
           attemptId: input.attemptId,
           actor: input.actor,
-          approved: true,
+          approved: input.approved ?? true,
           at: input.at,
         })
         .pipe(
@@ -455,6 +457,10 @@ const make = Effect.gen(function* () {
                 }),
           ),
         );
+
+      // The turn interrupt below only ends a live turn; verification runs in the supervisor, so it
+      // needs its own signal or its checks would keep running invisibly after the cancel.
+      yield* supervisor.cancel(input.attemptId);
 
       if (attempt.thread_id !== null) {
         // Stopping the turn is best-effort: the attempt is already cancelled, and the caller must

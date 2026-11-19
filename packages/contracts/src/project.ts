@@ -559,6 +559,8 @@ export type ProjectCortexExecutionsResult = typeof ProjectCortexExecutionsResult
 export const ProjectCortexApproveExecutionInput = Schema.Struct({
   projectId: ProjectId,
   attemptId: TrimmedNonEmptyString,
+  // Omitted means approve; false records a rejection through the same decision path.
+  approved: Schema.optional(Schema.Boolean),
 });
 export type ProjectCortexApproveExecutionInput = typeof ProjectCortexApproveExecutionInput.Type;
 
