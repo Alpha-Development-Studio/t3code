@@ -107,6 +107,10 @@ export class CortexExecutionStore extends Context.Service<
       readonly at: string;
     }) => Effect.Effect<void, CortexExecutionStoreError | CortexExecutionStateError>;
     readonly recoverInterrupted: (at: string) => Effect.Effect<number, CortexExecutionStoreError>;
+    readonly interrupt: (input: {
+      readonly attemptId: string;
+      readonly at: string;
+    }) => Effect.Effect<void, CortexExecutionStoreError | CortexExecutionStateError>;
     readonly get: (
       attemptId: string,
     ) => Effect.Effect<CortexExecutionAttempt | null, CortexExecutionStoreError>;
@@ -344,6 +348,16 @@ const make = Effect.gen(function* () {
     Effect.mapError(error("recover")),
   );
 
+  const interrupt: CortexExecutionStore["Service"]["interrupt"] = Effect.fn(
+    "CortexExecutionStore.interrupt",
+  )(function* (input) {
+    const rows = yield* sql`UPDATE cortex_execution_attempts SET status = 'interrupted',
+        updated_at = ${input.at}
+        WHERE attempt_id = ${input.attemptId} AND status IN ('running', 'verifying')
+        RETURNING attempt_id`.pipe(Effect.mapError(error("interrupt")));
+    if (rows.length !== 1) return yield* new CortexExecutionStateError({ operation: "interrupt" });
+  });
+
   return CortexExecutionStore.of({
     create,
     decide,
@@ -351,6 +365,7 @@ const make = Effect.gen(function* () {
     beginVerification,
     finishVerification,
     recoverInterrupted,
+    interrupt,
     get,
     listByProject,
   });

@@ -7,6 +7,7 @@ import {
   ProjectId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -14,6 +15,7 @@ import * as Option from "effect/Option";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as CortexAttemptSupervisor from "./CortexAttemptSupervisor.ts";
 import * as CortexExecutionStore from "./CortexExecutionStore.ts";
 import * as CortexExecutions from "./CortexExecutions.ts";
 import * as CortexWorktreeVerification from "./CortexWorktreeVerification.ts";
@@ -110,14 +112,23 @@ const worktreeVerificationLayer = Layer.mock(CortexWorktreeVerification.CortexWo
   },
 );
 
-const layer = CortexExecutions.layer.pipe(
-  Layer.provideMerge(CortexExecutionStore.layer.pipe(Layer.provide(worktreeVerificationLayer))),
-  Layer.provideMerge(Sqlite.layerMemory),
-  Layer.provide(
-    Layer.mergeAll(projectServiceLayer, workspaceFileSystemLayer, threadManagementLayer),
-  ),
-  Layer.provide(NodeServices.layer),
-);
+const supervisorLayer = Layer.mock(CortexAttemptSupervisor.CortexAttemptSupervisor)({
+  supervise: () => Effect.void,
+});
+const storeLayer = CortexExecutionStore.layer.pipe(Layer.provide(worktreeVerificationLayer));
+const makeLayer = (
+  executionsSupervisorLayer: Layer.Layer<CortexAttemptSupervisor.CortexAttemptSupervisor>,
+) =>
+  CortexExecutions.layer.pipe(
+    Layer.provideMerge(executionsSupervisorLayer),
+    Layer.provideMerge(storeLayer),
+    Layer.provideMerge(Sqlite.layerMemory),
+    Layer.provide(
+      Layer.mergeAll(projectServiceLayer, workspaceFileSystemLayer, threadManagementLayer),
+    ),
+    Layer.provide(NodeServices.layer),
+  );
+const layer = makeLayer(supervisorLayer);
 
 it.live("lists and approves attempts within one project only", () =>
   Effect.scoped(
@@ -302,5 +313,46 @@ it.live("starts an approved attempt in its project thread worktree", () =>
       assert.isTrue(Exit.isFailure(foreign));
       assert.equal((yield* store.get("start-3"))?.status, "approved");
     }).pipe(Effect.provide(layer)),
+  ),
+);
+
+it.live("forks supervision after starting an approved attempt", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const supervised =
+        yield* Deferred.make<CortexAttemptSupervisor.CortexAttemptSupervisorInput>();
+      const testSupervisorLayer = Layer.mock(CortexAttemptSupervisor.CortexAttemptSupervisor)({
+        supervise: (input) => Deferred.succeed(supervised, input).pipe(Effect.asVoid),
+      });
+      const testLayer = makeLayer(testSupervisorLayer);
+
+      yield* Effect.gen(function* () {
+        const executions = yield* CortexExecutions.CortexExecutions;
+
+        yield* executions.create({
+          projectId: projectA,
+          taskKey: "P1",
+          attemptId: "start-fork",
+          at: "2026-01-01T00:30:00.000Z",
+        });
+        yield* executions.approve({
+          projectId: projectA,
+          attemptId: "start-fork",
+          actor: "owner",
+          at: "2026-01-01T00:31:00.000Z",
+        });
+        yield* executions.start({
+          projectId: projectA,
+          attemptId: "start-fork",
+          threadId,
+          at: "2026-01-01T00:32:00.000Z",
+        });
+
+        const input = yield* Deferred.await(supervised);
+        assert.equal(input.projectId, projectA);
+        assert.equal(input.attemptId, "start-fork");
+        assert.equal(input.threadId, threadId);
+      }).pipe(Effect.provide(testLayer));
+    }),
   ),
 );

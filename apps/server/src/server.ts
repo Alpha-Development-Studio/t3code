@@ -130,6 +130,7 @@ import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
 import * as ProjectFaviconResolver from "./project/ProjectFaviconResolver.ts";
 import * as T3ProjectFileLoader from "./project/T3ProjectFileLoader.ts";
 import * as RepositoryIdentityResolver from "./project/RepositoryIdentityResolver.ts";
+import * as CortexAttemptSupervisor from "./workspace/CortexAttemptSupervisor.ts";
 import * as CortexExecutionRecovery from "./workspace/CortexExecutionRecovery.ts";
 import * as CortexExecutions from "./workspace/CortexExecutions.ts";
 import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
@@ -558,7 +559,9 @@ const layerWorkspace = Layer.mergeAll(
 );
 
 const layerCortexExecution = CortexExecutions.layer.pipe(
-  Layer.provideMerge(CortexExecutionRecovery.layer),
+  Layer.provideMerge(
+    CortexAttemptSupervisor.layer.pipe(Layer.provideMerge(CortexExecutionRecovery.layer)),
+  ),
 );
 
 const layerProjectFaviconResolver = ProjectFaviconResolver.layer.pipe(

@@ -12,6 +12,7 @@ import * as Option from "effect/Option";
 
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as CortexAttemptSupervisor from "./CortexAttemptSupervisor.ts";
 import * as CortexExecutionStore from "./CortexExecutionStore.ts";
 import * as WorkspaceFileSystem from "./WorkspaceFileSystem.ts";
 
@@ -66,9 +67,11 @@ export class CortexExecutions extends Context.Service<
 
 const make = Effect.gen(function* () {
   const store = yield* CortexExecutionStore.CortexExecutionStore;
+  const supervisor = yield* CortexAttemptSupervisor.CortexAttemptSupervisor;
   const projectService = yield* ProjectService.ProjectService;
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
   const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+  const layerScope = yield* Effect.scope;
 
   const failure = (
     projectId: ProjectId,
@@ -304,6 +307,13 @@ const make = Effect.gen(function* () {
       if (!updated) {
         return yield* notFound(input.projectId, input.attemptId);
       }
+      yield* supervisor
+        .supervise({
+          projectId: input.projectId,
+          attemptId: input.attemptId,
+          threadId: input.threadId,
+        })
+        .pipe(Effect.forkIn(layerScope));
       return summary(updated);
     },
   );
