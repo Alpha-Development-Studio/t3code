@@ -16,7 +16,7 @@ const task = {
   title: "Example",
   prompt: "Example",
   dependsOn: [],
-  verification: ["must-not-run"],
+  verification: ["git rev-parse --verify refs/heads/cortex-missing"],
   taskType: "coding",
   impact: 3,
   selfCheck: false,
@@ -72,7 +72,13 @@ const started = (
   project: string,
 ) =>
   Effect.gen(function* () {
-    yield* store.create({ attemptId: input.attemptId, projectId: "project", task, at });
+    // One active attempt per task key: each fixture attempt owns its own key.
+    yield* store.create({
+      attemptId: input.attemptId,
+      projectId: "project",
+      task: { ...task, key: input.attemptId },
+      at,
+    });
     yield* store.decide({ attemptId: input.attemptId, actor: "owner", approved: true, at });
     yield* store.markRunning({
       attemptId: input.attemptId,
@@ -91,7 +97,12 @@ it.live("binds an approval to one isolated clean worktree", () =>
       yield* Effect.gen(function* () {
         yield* migration;
         const store = yield* CortexExecutionStore.CortexExecutionStore;
-        yield* store.create({ attemptId: "pending", projectId: "project", task, at });
+        yield* store.create({
+          attemptId: "pending",
+          projectId: "project",
+          task: { ...task, key: "pending" },
+          at,
+        });
         assert.isTrue(
           yield* Effect.isFailure(
             store.markRunning({
@@ -109,7 +120,12 @@ it.live("binds an approval to one isolated clean worktree", () =>
             store.decide({ attemptId: "pending", actor: "other", approved: true, at }),
           ),
         );
-        yield* store.create({ attemptId: "denied", projectId: "project", task, at });
+        yield* store.create({
+          attemptId: "denied",
+          projectId: "project",
+          task: { ...task, key: "denied" },
+          at,
+        });
         yield* store.decide({ attemptId: "denied", actor: "owner", approved: false, at });
         assert.isTrue(
           yield* Effect.isFailure(
@@ -128,7 +144,12 @@ it.live("binds an approval to one isolated clean worktree", () =>
       yield* fs.writeFileString(path.join(worktree, "tracked.txt"), "dirty\n");
       yield* Effect.gen(function* () {
         const store = yield* CortexExecutionStore.CortexExecutionStore;
-        yield* store.create({ attemptId: "dirty", projectId: "project", task, at });
+        yield* store.create({
+          attemptId: "dirty",
+          projectId: "project",
+          task: { ...task, key: "dirty" },
+          at,
+        });
         yield* store.decide({ attemptId: "dirty", actor: "owner", approved: true, at });
         for (const candidate of [worktree, project]) {
           assert.isTrue(
@@ -176,7 +197,7 @@ it.live("blocks completion when files change during verification", () =>
         const stored = JSON.parse(row!.verification_json!);
         assert.include(stored.verdict.unavailable, "worktree-changed-during-verification");
         assert.notEqual(stored.verdict.state, "passed");
-        assert.equal(stored.evidence.commands[0], "unavailable");
+        assert.equal(stored.evidence.commands[0], "failed");
         assert.equal(yield* fs.readFileString(path.join(project, "tracked.txt")), "original\n");
       }).pipe(Effect.provide(storeLayer(dbPath)));
     }).pipe(Effect.provide(ProcessRunner.layer.pipe(Layer.provideMerge(NodeServices.layer)))),
@@ -210,10 +231,14 @@ it.live("ignores caller-supplied evidence and derives the verdict from the serve
         const row = yield* store.get("forged");
         assert.equal(row?.status, "blocked");
         const stored = JSON.parse(row!.verification_json!);
-        assert.equal(stored.verdict.state, "unavailable");
-        assert.equal(stored.evidence.commands[0], "unavailable");
+        assert.equal(stored.verdict.state, "failed");
+        assert.equal(stored.evidence.commands[0], "failed");
         assert.equal(stored.evidence.secrets, "unavailable");
-        assert.include(stored.verdict.unavailable, "command:1");
+        assert.include(stored.verdict.failed, "command:1");
+        assert.equal(stored.verdict.commandFailures[0].check, "command:1");
+        assert.equal(stored.verdict.commandFailures[0].command, task.verification[0]);
+        assert.notEqual(stored.verdict.commandFailures[0].exitCode, 0);
+        assert.isTrue(stored.verdict.commandFailures[0].output.length > 0);
       }).pipe(Effect.provide(storeLayer(dbPath)));
     }).pipe(Effect.provide(ProcessRunner.layer.pipe(Layer.provideMerge(NodeServices.layer)))),
   ),
@@ -227,7 +252,12 @@ it.live("voids approvals and in-flight attempts across a restart", () =>
       yield* Effect.gen(function* () {
         yield* migration;
         const store = yield* CortexExecutionStore.CortexExecutionStore;
-        yield* store.create({ attemptId: "queued", projectId: "project", task, at });
+        yield* store.create({
+          attemptId: "queued",
+          projectId: "project",
+          task: { ...task, key: "queued" },
+          at,
+        });
         yield* store.decide({ attemptId: "queued", actor: "owner", approved: true, at });
         yield* started(store, { attemptId: "live", threadId: "live", worktree }, project);
         yield* started(
@@ -325,7 +355,12 @@ it.live("rejects a second attempt claiming the same worktree or thread", () =>
         yield* migration;
         const store = yield* CortexExecutionStore.CortexExecutionStore;
         yield* started(store, { attemptId: "owner", threadId: "thread", worktree }, project);
-        yield* store.create({ attemptId: "thief", projectId: "project", task, at });
+        yield* store.create({
+          attemptId: "thief",
+          projectId: "project",
+          task: { ...task, key: "thief" },
+          at,
+        });
         yield* store.decide({ attemptId: "thief", actor: "owner", approved: true, at });
         assert.isTrue(
           yield* Effect.isFailure(
@@ -350,6 +385,28 @@ it.live("rejects a second attempt claiming the same worktree or thread", () =>
           ),
         );
         assert.equal((yield* store.get("thief"))?.status, "approved");
+      }).pipe(Effect.provide(storeLayer(dbPath)));
+    }).pipe(Effect.provide(ProcessRunner.layer.pipe(Layer.provideMerge(NodeServices.layer)))),
+  ),
+);
+
+it.live("allows one active attempt per task key and frees it when the attempt ends", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { dbPath } = yield* setup;
+      yield* Effect.gen(function* () {
+        yield* migration;
+        const store = yield* CortexExecutionStore.CortexExecutionStore;
+        yield* store.create({ attemptId: "only", projectId: "project", task, at });
+        assert.isTrue(
+          yield* Effect.isFailure(
+            store.create({ attemptId: "second", projectId: "project", task, at }),
+          ),
+        );
+        // A rejected attempt is terminal, so the task key becomes available again.
+        yield* store.decide({ attemptId: "only", actor: "owner", approved: false, at });
+        yield* store.create({ attemptId: "second", projectId: "project", task, at });
+        assert.equal((yield* store.get("second"))?.status, "awaiting_approval");
       }).pipe(Effect.provide(storeLayer(dbPath)));
     }).pipe(Effect.provide(ProcessRunner.layer.pipe(Layer.provideMerge(NodeServices.layer)))),
   ),

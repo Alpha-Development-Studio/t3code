@@ -59,11 +59,12 @@ it.live("startup recovery marks only nonterminal Cortex attempts interrupted", (
           ["cortex_execution_attempts"],
         );
 
-        const taskJson = JSON.stringify(task);
         for (const [attemptId, status] of attempts) {
+          // One active attempt per task key, so each seeded attempt owns its own key.
+          const taskJson = JSON.stringify({ ...task, key: attemptId });
           yield* sql`INSERT INTO cortex_execution_attempts
             (attempt_id, project_id, task_key, task_json, status, created_at, updated_at)
-            VALUES (${attemptId}, ${"project:recovery"}, ${task.key}, ${taskJson}, ${status},
+            VALUES (${attemptId}, ${"project:recovery"}, ${attemptId}, ${taskJson}, ${status},
               ${at}, ${at})`;
         }
       }).pipe(Effect.provide(seedLayer));
@@ -78,10 +79,10 @@ it.live("startup recovery marks only nonterminal Cortex attempts interrupted", (
       yield* Effect.gen(function* () {
         const store = yield* CortexExecutionStore.CortexExecutionStore;
         for (const [attemptId, status] of attempts) {
-          assert.equal(
-            (yield* store.get(attemptId))?.status,
-            staleStatuses.has(status) ? "interrupted" : status,
-          );
+          const row = yield* store.get(attemptId);
+          assert.equal(row?.status, staleStatuses.has(status) ? "interrupted" : status);
+          // A restart voids in-flight work for its own reason, distinct from a failed turn.
+          assert.equal(row?.end_reason, staleStatuses.has(status) ? "server_restart" : null);
         }
       }).pipe(Effect.provide(recoveryLayer));
     }),

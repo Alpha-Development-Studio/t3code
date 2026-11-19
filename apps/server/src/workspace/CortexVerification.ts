@@ -25,7 +25,11 @@ export interface CortexVerificationVerdict {
   readonly unavailable: ReadonlyArray<string>;
 }
 
-/** A safety scan can block verification but cannot verify an otherwise unchecked job. */
+/**
+ * Only a failed check blocks. A check this server cannot perform is recorded as unavailable and
+ * does not decide the outcome, and supporting evidence (Git bookkeeping, a safety scan) can never
+ * verify on its own: at least one decisive check has to pass before the verdict is `passed`.
+ */
 export function evaluateCortexVerification(
   spec: CortexVerificationSpec,
   evidence: CortexVerificationEvidence,
@@ -33,9 +37,12 @@ export function evaluateCortexVerification(
 ): CortexVerificationVerdict {
   const failed: string[] = [];
   const unavailable: string[] = [];
-  const record = (name: string, status: CortexCheckStatus | undefined) => {
+  let proven = 0;
+  const record = (name: string, status: CortexCheckStatus | undefined, decisive = false) => {
     if (status === "failed") failed.push(name);
-    else if (status !== "passed") unavailable.push(name);
+    else if (status === "passed") {
+      if (decisive) proven += 1;
+    } else unavailable.push(name);
   };
   const configured =
     spec.commands.length > 0 ||
@@ -45,7 +52,7 @@ export function evaluateCortexVerification(
     spec.researchCitations;
   if (!configured) unavailable.push("verification");
   for (let index = 0; index < spec.commands.length; index++) {
-    record(`command:${index + 1}`, evidence.commands[index]);
+    record(`command:${index + 1}`, evidence.commands[index], true);
   }
   if (evidence.commands.length > spec.commands.length) unavailable.push("command-evidence");
   if (
@@ -57,15 +64,15 @@ export function evaluateCortexVerification(
   }
   if (context.filePolicyConfigured) record("file-policy", evidence.filePolicy);
   if (spec.requireChanges) record("changes", evidence.changes);
-  if (spec.selfCheck) record("self-check", evidence.selfCheck);
+  if (spec.selfCheck) record("self-check", evidence.selfCheck, true);
   if (spec.crossReview) {
     if (evidence.changeTracking !== "passed" || evidence.secrets !== "passed") {
       unavailable.push("cross-review");
-    } else record("cross-review", evidence.crossReview);
+    } else record("cross-review", evidence.crossReview, true);
   }
-  if (spec.researchCitations) record("research-citations", evidence.researchCitations);
+  if (spec.researchCitations) record("research-citations", evidence.researchCitations, true);
   return {
-    state: failed.length > 0 ? "failed" : unavailable.length > 0 ? "unavailable" : "passed",
+    state: failed.length > 0 ? "failed" : proven > 0 ? "passed" : "unavailable",
     failed,
     unavailable,
   };

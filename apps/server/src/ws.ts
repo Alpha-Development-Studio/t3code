@@ -3066,6 +3066,18 @@ export const layerWsRpc = (
                 .pipe(Effect.map((attempt) => ({ attempt }))),
             ),
           ),
+        [WS_METHODS.projectsCortexCancelExecution]: (input) =>
+          DateTime.now.pipe(
+            Effect.flatMap((now) =>
+              cortexExecutions
+                .cancel({
+                  projectId: input.projectId,
+                  attemptId: input.attemptId,
+                  at: DateTime.formatIso(now),
+                })
+                .pipe(Effect.map((attempt) => ({ attempt }))),
+            ),
+          ),
         [WS_METHODS.projectsMutate]: (mutation) =>
           startup.enqueueCommand(mutateProject(mutation)).pipe(
             Effect.mapError(

@@ -177,6 +177,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.projectsCortexApproveExecution]: "workspace",
   [WS_METHODS.projectsCortexCreateExecution]: "workspace",
   [WS_METHODS.projectsCortexStartExecution]: "workspace",
+  [WS_METHODS.projectsCortexCancelExecution]: "workspace",
   [WS_METHODS.projectsSearchContents]: "workspace",
   [WS_METHODS.projectsSearchEntries]: "workspace",
   [WS_METHODS.projectsWriteFile]: "workspace",

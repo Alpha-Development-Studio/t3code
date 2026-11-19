@@ -1,4 +1,11 @@
-import { CommandId, MessageId, type ProjectId, type ThreadId } from "@t3tools/contracts";
+import {
+  CommandId,
+  type CortexExecutionEndReason,
+  MessageId,
+  type CortexPlanTask,
+  type ProjectId,
+  type ThreadId,
+} from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -13,7 +20,36 @@ export interface CortexAttemptSupervisorInput {
   readonly projectId: ProjectId;
   readonly attemptId: string;
   readonly threadId: ThreadId;
+  /** Dependencies the plan already counts as complete, so the turn does not redo them. */
+  readonly completedDependencies: ReadonlyArray<string>;
 }
+
+/**
+ * The turn is told what it will be graded on: the checks that run in its worktree, the exact
+ * self-check lines the server parses, and the dependency work the plan already counts as done.
+ */
+export const cortexAttemptTurnText = (
+  task: CortexPlanTask,
+  completedDependencies: ReadonlyArray<string>,
+): string =>
+  [
+    `Cortex task ${task.key}: ${task.title}`,
+    "",
+    task.prompt,
+    "",
+    "Verification checks that will run in this worktree:",
+    ...(task.verification.length === 0
+      ? ["None. Verification is limited to the recorded file changes."]
+      : task.verification.map((command, index) => `${index + 1}. ${command}`)),
+    "",
+    "Required self-check lines in your final message:",
+    "Files changed: <paths you changed, or none>",
+    "Tests run: <command and its exit code, or none>",
+    "Not changed: <paths you left untouched, or none>",
+    ...(completedDependencies.length === 0
+      ? []
+      : ["", `Already completed in the plan: ${completedDependencies.join(", ")}.`]),
+  ].join("\n");
 
 export class CortexAttemptSupervisor extends Context.Service<
   CortexAttemptSupervisor,
@@ -27,9 +63,9 @@ const make = Effect.gen(function* () {
   const store = yield* CortexExecutionStore.CortexExecutionStore;
   const threads = yield* ThreadManagementService.ThreadManagementService;
 
-  const interrupt = (attemptId: string) =>
+  const interrupt = (attemptId: string, reason: CortexExecutionEndReason) =>
     DateTime.now.pipe(
-      Effect.flatMap((now) => store.interrupt({ attemptId, at: DateTime.formatIso(now) })),
+      Effect.flatMap((now) => store.interrupt({ attemptId, reason, at: DateTime.formatIso(now) })),
       Effect.ignore,
     );
 
@@ -52,7 +88,7 @@ const make = Effect.gen(function* () {
         commandId: CommandId.make(`cortex:${input.attemptId}:dispatch`),
         threadId: input.threadId,
         messageId: MessageId.make(`cortex:${input.attemptId}:message`),
-        text: `Cortex task ${attempt.task.key}: ${attempt.task.title}\n\n${attempt.task.prompt}`,
+        text: cortexAttemptTurnText(attempt.task, input.completedDependencies),
         attachments: [],
         // Queue instead of steering so an approved attempt never joins unrelated live work.
         mode: "queue",
@@ -67,15 +103,42 @@ const make = Effect.gen(function* () {
         timeoutMs: TURN_TIMEOUT_MS,
       });
 
-      if (waited.timedOut || waited.run?.status !== "completed") {
-        yield* interrupt(input.attemptId);
+      if (waited.timedOut) {
+        yield* interrupt(input.attemptId, "timed_out");
+        return;
+      }
+      if (waited.run?.status !== "completed") {
+        yield* interrupt(input.attemptId, "turn_failed");
         return;
       }
 
-      const at = yield* DateTime.now;
+      const startedAt = yield* DateTime.now;
       yield* store.beginVerification({
         attemptId: input.attemptId,
-        at: DateTime.formatIso(at),
+        at: DateTime.formatIso(startedAt),
+      });
+
+      // The self-check judges the turn's own claims, read back from the thread projection: a
+      // client never supplies what verification is graded against.
+      const selfCheckOutput = yield* threads.getThreadProjection(input.threadId).pipe(
+        Effect.map((projection) => {
+          const text = projection.messages
+            .filter(
+              (message) => message.role === "assistant" && message.runId === dispatched.run.id,
+            )
+            .map((message) => message.text)
+            .join("\n\n")
+            .trim();
+          return text === "" ? null : text;
+        }),
+        Effect.orElseSucceed(() => null),
+      );
+
+      const finishedAt = yield* DateTime.now;
+      yield* store.finishVerification({
+        attemptId: input.attemptId,
+        at: DateTime.formatIso(finishedAt),
+        ...(selfCheckOutput === null ? {} : { selfCheckOutput }),
       });
     }).pipe(
       Effect.catchCause((cause) =>
@@ -84,7 +147,7 @@ const make = Effect.gen(function* () {
             attemptId: input.attemptId,
             cause,
           });
-          yield* interrupt(input.attemptId);
+          yield* interrupt(input.attemptId, "supervision_error");
         }),
       ),
     );

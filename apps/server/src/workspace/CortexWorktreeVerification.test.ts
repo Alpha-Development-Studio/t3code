@@ -12,10 +12,10 @@ const task = {
   title: "Changes",
   prompt: "Changes",
   dependsOn: [],
-  verification: ["must-not-run"],
+  verification: ["git rev-parse --verify HEAD"],
   taskType: "coding",
   impact: 3,
-  selfCheck: false,
+  selfCheck: true,
   requireChanges: true,
   crossReview: false,
 } as const;
@@ -151,14 +151,82 @@ it.live("never reports Git bookkeeping alone as a passed verdict", () =>
       const baseline = yield* verifier.capture({ projectRoot: project, worktreeRoot: worktree });
       assert.isNotNull(baseline);
       yield* fs.writeFileString(path.join(worktree, "tracked.txt"), "changed\n");
-      const inspection = yield* verifier.inspect({ baseline: baseline!, task });
+      const inspection = yield* verifier.inspect({
+        baseline: baseline!,
+        task: { ...task, verification: [], selfCheck: false },
+      });
       assert.isNotNull(inspection.snapshot);
       assert.equal(inspection.evidence.changeTracking, "passed");
       assert.equal(inspection.evidence.changes, "passed");
       assert.equal(inspection.verdict.state, "unavailable");
-      assert.include(inspection.verdict.unavailable, "command:1");
       assert.include(inspection.verdict.unavailable, "secrets");
       assert.equal(yield* fs.readFileString(path.join(project, "tracked.txt")), "original\n");
+    }).pipe(Effect.provide(services)),
+  ),
+);
+
+it.live("runs the declared checks in the worktree and feeds the self-check parser", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { fs, path, project, worktree } = yield* setup;
+      const verifier = yield* CortexWorktreeVerification.CortexWorktreeVerification;
+      const baseline = yield* verifier.capture({ projectRoot: project, worktreeRoot: worktree });
+      assert.isNotNull(baseline);
+      yield* fs.writeFileString(path.join(worktree, "tracked.txt"), "changed\n");
+      const inspection = yield* verifier.inspect({
+        baseline: baseline!,
+        task,
+        selfCheckOutput:
+          "SELF-CHECK\nFiles changed: tracked.txt\nTests run: git rev-parse (exit 0)\nNot changed: docs",
+      });
+      assert.deepEqual(inspection.evidence.commands, ["passed"]);
+      assert.equal(inspection.evidence.selfCheck, "passed");
+      assert.equal(inspection.verdict.state, "passed");
+      assert.deepEqual(inspection.verdict.failed, []);
+    }).pipe(Effect.provide(services)),
+  ),
+);
+
+it.live("fails verification when a declared check exits unsuccessfully", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { fs, path, project, worktree } = yield* setup;
+      const verifier = yield* CortexWorktreeVerification.CortexWorktreeVerification;
+      const baseline = yield* verifier.capture({ projectRoot: project, worktreeRoot: worktree });
+      assert.isNotNull(baseline);
+      yield* fs.writeFileString(path.join(worktree, "tracked.txt"), "changed\n");
+      const inspection = yield* verifier.inspect({
+        baseline: baseline!,
+        task: { ...task, verification: ["git rev-parse --verify refs/heads/cortex-missing"] },
+      });
+      assert.deepEqual(inspection.evidence.commands, ["failed"]);
+      assert.equal(inspection.verdict.state, "failed");
+      assert.deepEqual(inspection.verdict.failed, ["command:1"]);
+      const failure = inspection.commandFailures[0];
+      assert.equal(failure?.check, "command:1");
+      assert.equal(failure?.command, "git rev-parse --verify refs/heads/cortex-missing");
+      assert.notEqual(failure?.exitCode, 0);
+      assert.isTrue((failure?.output.length ?? 0) > 0);
+    }).pipe(Effect.provide(services)),
+  ),
+);
+
+it.live("reports every check unavailable when the worktree cannot be observed", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { fs, path, project, worktree } = yield* setup;
+      const verifier = yield* CortexWorktreeVerification.CortexWorktreeVerification;
+      const baseline = yield* verifier.capture({ projectRoot: project, worktreeRoot: worktree });
+      assert.isNotNull(baseline);
+      yield* fs.writeFileString(path.join(worktree, "tracked.txt"), "changed\n");
+      const inspection = yield* verifier.inspect({
+        baseline: { ...baseline!, head: "b".repeat(40) },
+        task,
+      });
+      assert.isNull(inspection.snapshot);
+      assert.deepEqual(inspection.evidence.commands, ["unavailable"]);
+      assert.equal(inspection.verdict.state, "unavailable");
+      assert.include(inspection.verdict.unavailable, "command:1");
     }).pipe(Effect.provide(services)),
   ),
 );

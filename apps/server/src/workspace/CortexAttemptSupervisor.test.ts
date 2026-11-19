@@ -1,6 +1,11 @@
 import { assert, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { ProjectId, RunId, ThreadId } from "@t3tools/contracts";
+import {
+  type OrchestrationV2ThreadProjection,
+  ProjectId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
@@ -23,30 +28,84 @@ const task = {
   title: "Example task",
   prompt: "Do the work",
   dependsOn: [],
-  verification: [],
+  verification: ["pnpm test"],
   taskType: "coding",
   impact: 3,
-  selfCheck: false,
+  selfCheck: true,
   requireChanges: false,
   crossReview: false,
 } as const;
 
-const verifierLayer = Layer.mock(CortexWorktreeVerification.CortexWorktreeVerification)({
-  capture: ({ projectRoot, worktreeRoot }) =>
-    Effect.succeed({
-      projectRoot,
-      worktreeRoot,
-      commonGitDirectory: "/repo/.git",
-      projectGitDirectory: "/repo/.git",
-      worktreeGitDirectory: "/repo/.git/worktrees/supervisor",
-      head,
-    }),
-  observe: () => Effect.succeed({ head, changedPaths: [], digest: "" }),
-});
+const selfCheck =
+  "SELF-CHECK\nFiles changed: none\nTests run: pnpm test (exit 0)\nNot changed: none";
 
-const makeLayer = (threadLayer: Layer.Layer<ThreadManagementService.ThreadManagementService>) =>
+const passingInspection = {
+  evidence: {
+    commands: ["passed"],
+    changeTracking: "passed",
+    secrets: "unavailable",
+    filePolicy: "unavailable",
+    selfCheck: "passed",
+  },
+  snapshot: { head, changedPaths: [], digest: "" },
+  verdict: { state: "passed", failed: [], unavailable: [] },
+  commandFailures: [],
+} as const;
+
+const blockingInspection = {
+  evidence: {
+    commands: ["failed"],
+    changeTracking: "passed",
+    secrets: "unavailable",
+    filePolicy: "unavailable",
+  },
+  snapshot: { head, changedPaths: [], digest: "" },
+  verdict: { state: "failed", failed: ["command:1"], unavailable: [] },
+  commandFailures: [
+    {
+      check: "command:1",
+      command: "pnpm test",
+      exitCode: 1,
+      timedOut: false,
+      output: "1 failing",
+    },
+  ],
+} as const;
+
+const verifierLayer = (
+  inspection: typeof passingInspection | typeof blockingInspection,
+  seen?: Ref.Ref<string | null>,
+) =>
+  Layer.mock(CortexWorktreeVerification.CortexWorktreeVerification)({
+    capture: ({ projectRoot, worktreeRoot }) =>
+      Effect.succeed({
+        projectRoot,
+        worktreeRoot,
+        commonGitDirectory: "/repo/.git",
+        projectGitDirectory: "/repo/.git",
+        worktreeGitDirectory: "/repo/.git/worktrees/supervisor",
+        head,
+      }),
+    observe: () => Effect.succeed({ head, changedPaths: [], digest: "" }),
+    inspect: (input) =>
+      (seen === undefined ? Effect.void : Ref.set(seen, input.selfCheckOutput ?? null)).pipe(
+        Effect.as(inspection),
+      ),
+  });
+
+const projection = {
+  messages: [{ role: "assistant", runId, text: selfCheck }],
+} as unknown as OrchestrationV2ThreadProjection;
+
+const makeLayer = (
+  threadLayer: Layer.Layer<ThreadManagementService.ThreadManagementService>,
+  verdict: typeof passingInspection | typeof blockingInspection,
+  seen?: Ref.Ref<string | null>,
+) =>
   CortexAttemptSupervisor.layer.pipe(
-    Layer.provideMerge(CortexExecutionStore.layer.pipe(Layer.provide(verifierLayer))),
+    Layer.provideMerge(
+      CortexExecutionStore.layer.pipe(Layer.provide(verifierLayer(verdict, seen))),
+    ),
     Layer.provideMerge(Sqlite.layerMemory),
     Layer.provide(threadLayer),
     Layer.provide(NodeServices.layer),
@@ -78,10 +137,11 @@ const failedWait = {
   timedOut: false,
 } as unknown as ThreadManagementService.ThreadManagementWaitResult;
 
-it.live("dispatches the task turn and advances the attempt into verification", () =>
+it.live("dispatches the task turn and settles the attempt through verification", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const sent = yield* Ref.make<ThreadManagementService.ThreadManagementSendInput | null>(null);
+      const seen = yield* Ref.make<string | null>(null);
       const threadLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
         sendToThread: (input) =>
           Ref.set(sent, input).pipe(
@@ -90,19 +150,63 @@ it.live("dispatches the task turn and advances the attempt into verification", (
             } as unknown as ThreadManagementService.ThreadManagementSendResult),
           ),
         waitForThread: () => Effect.succeed(completedWait),
+        getThreadProjection: () => Effect.succeed(projection),
       });
-      const layer = makeLayer(threadLayer);
+      const layer = makeLayer(threadLayer, passingInspection, seen);
 
       yield* Effect.gen(function* () {
         const store = yield* CortexExecutionStore.CortexExecutionStore;
         const supervisor = yield* CortexAttemptSupervisor.CortexAttemptSupervisor;
         yield* startAttempt(store);
 
-        yield* supervisor.supervise({ projectId, attemptId, threadId });
+        // Sections that do not apply are omitted rather than rendered as empty lists.
+        assert.equal(
+          CortexAttemptSupervisor.cortexAttemptTurnText({ ...task, verification: [] }, []),
+          [
+            "Cortex task P1: Example task",
+            "",
+            "Do the work",
+            "",
+            "Verification checks that will run in this worktree:",
+            "None. Verification is limited to the recorded file changes.",
+            "",
+            "Required self-check lines in your final message:",
+            "Files changed: <paths you changed, or none>",
+            "Tests run: <command and its exit code, or none>",
+            "Not changed: <paths you left untouched, or none>",
+          ].join("\n"),
+        );
 
-        assert.equal((yield* store.get(attemptId))?.status, "verifying");
+        yield* supervisor.supervise({
+          projectId,
+          attemptId,
+          threadId,
+          completedDependencies: ["P0"],
+        });
+
+        assert.equal((yield* store.get(attemptId))?.status, "verified");
+        // The self-check is graded from the turn's own transcript, never from a caller.
+        assert.equal(yield* Ref.get(seen), selfCheck);
         const dispatched = yield* Ref.get(sent);
-        assert.equal(dispatched?.text, "Cortex task P1: Example task\n\nDo the work");
+        // The turn carries the contract it will be graded against, not only the prompt.
+        assert.equal(
+          dispatched?.text,
+          [
+            "Cortex task P1: Example task",
+            "",
+            "Do the work",
+            "",
+            "Verification checks that will run in this worktree:",
+            "1. pnpm test",
+            "",
+            "Required self-check lines in your final message:",
+            "Files changed: <paths you changed, or none>",
+            "Tests run: <command and its exit code, or none>",
+            "Not changed: <paths you left untouched, or none>",
+            "",
+            "Already completed in the plan: P0.",
+          ].join("\n"),
+        );
         assert.equal(dispatched?.mode, "queue");
         assert.equal(dispatched?.commandId, `cortex:${attemptId}:dispatch`);
         assert.equal(dispatched?.messageId, `cortex:${attemptId}:message`);
@@ -110,6 +214,45 @@ it.live("dispatches the task turn and advances the attempt into verification", (
     }),
   ),
 );
+
+it.live("blocks the attempt when a declared check fails", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const threadLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
+        sendToThread: () =>
+          Effect.succeed({
+            run: { id: runId, status: "running" },
+          } as unknown as ThreadManagementService.ThreadManagementSendResult),
+        waitForThread: () => Effect.succeed(completedWait),
+        getThreadProjection: () => Effect.succeed(projection),
+      });
+      const layer = makeLayer(threadLayer, blockingInspection);
+
+      yield* Effect.gen(function* () {
+        const store = yield* CortexExecutionStore.CortexExecutionStore;
+        const supervisor = yield* CortexAttemptSupervisor.CortexAttemptSupervisor;
+        yield* startAttempt(store);
+
+        yield* supervisor.supervise({
+          projectId,
+          attemptId,
+          threadId,
+          completedDependencies: [],
+        });
+
+        assert.equal((yield* store.get(attemptId))?.status, "blocked");
+        const stored = JSON.parse((yield* store.get(attemptId))!.verification_json!);
+        assert.deepEqual(stored.verdict.failed, ["command:1"]);
+      }).pipe(Effect.provide(layer));
+    }),
+  ),
+);
+
+const timedOutWait = {
+  threadId,
+  run: { id: runId, status: "running" },
+  timedOut: true,
+} as unknown as ThreadManagementService.ThreadManagementWaitResult;
 
 it.live("marks the attempt interrupted when its turn does not complete", () =>
   Effect.scoped(
@@ -121,16 +264,83 @@ it.live("marks the attempt interrupted when its turn does not complete", () =>
           } as unknown as ThreadManagementService.ThreadManagementSendResult),
         waitForThread: () => Effect.succeed(failedWait),
       });
-      const layer = makeLayer(threadLayer);
+      const layer = makeLayer(threadLayer, passingInspection);
 
       yield* Effect.gen(function* () {
         const store = yield* CortexExecutionStore.CortexExecutionStore;
         const supervisor = yield* CortexAttemptSupervisor.CortexAttemptSupervisor;
         yield* startAttempt(store);
 
-        yield* supervisor.supervise({ projectId, attemptId, threadId });
+        yield* supervisor.supervise({
+          projectId,
+          attemptId,
+          threadId,
+          completedDependencies: [],
+        });
 
-        assert.equal((yield* store.get(attemptId))?.status, "interrupted");
+        const row = yield* store.get(attemptId);
+        assert.equal(row?.status, "interrupted");
+        assert.equal(row?.end_reason, "turn_failed");
+      }).pipe(Effect.provide(layer));
+    }),
+  ),
+);
+
+it.live("records a timed-out turn as its own end reason", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const threadLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
+        sendToThread: () =>
+          Effect.succeed({
+            run: { id: runId, status: "running" },
+          } as unknown as ThreadManagementService.ThreadManagementSendResult),
+        waitForThread: () => Effect.succeed(timedOutWait),
+      });
+      const layer = makeLayer(threadLayer, passingInspection);
+
+      yield* Effect.gen(function* () {
+        const store = yield* CortexExecutionStore.CortexExecutionStore;
+        const supervisor = yield* CortexAttemptSupervisor.CortexAttemptSupervisor;
+        yield* startAttempt(store);
+
+        yield* supervisor.supervise({
+          projectId,
+          attemptId,
+          threadId,
+          completedDependencies: [],
+        });
+
+        const row = yield* store.get(attemptId);
+        assert.equal(row?.status, "interrupted");
+        assert.equal(row?.end_reason, "timed_out");
+      }).pipe(Effect.provide(layer));
+    }),
+  ),
+);
+
+it.live("records a supervision failure separately from a turn failure", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const threadLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
+        sendToThread: () => Effect.die(new Error("dispatch failed")),
+      });
+      const layer = makeLayer(threadLayer, passingInspection);
+
+      yield* Effect.gen(function* () {
+        const store = yield* CortexExecutionStore.CortexExecutionStore;
+        const supervisor = yield* CortexAttemptSupervisor.CortexAttemptSupervisor;
+        yield* startAttempt(store);
+
+        yield* supervisor.supervise({
+          projectId,
+          attemptId,
+          threadId,
+          completedDependencies: [],
+        });
+
+        const row = yield* store.get(attemptId);
+        assert.equal(row?.status, "interrupted");
+        assert.equal(row?.end_reason, "supervision_error");
       }).pipe(Effect.provide(layer));
     }),
   ),

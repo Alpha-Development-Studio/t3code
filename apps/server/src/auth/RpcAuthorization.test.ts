@@ -85,6 +85,7 @@ describe("RPC authorization scopes", () => {
       WS_METHODS.projectsCortexApproveExecution,
       WS_METHODS.projectsCortexCreateExecution,
       WS_METHODS.projectsCortexStartExecution,
+      WS_METHODS.projectsCortexCancelExecution,
     ]) {
       expect(requiredScopeForRpcMethod(method)).toBe(AuthOrchestrationOperateScope);
     }

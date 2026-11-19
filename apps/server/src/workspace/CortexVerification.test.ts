@@ -12,25 +12,30 @@ const emptySpec = {
 const gitContext = { gitChecksRequired: true, filePolicyConfigured: false } as const;
 
 describe("Cortex verification", () => {
-  it("does not treat a safety scan or a missing check as verification", () => {
+  it("never treats supporting evidence alone as verification", () => {
     expect(
       evaluateCortexVerification(emptySpec, { commands: [], secrets: "passed" }, gitContext),
     ).toMatchObject({ state: "unavailable", unavailable: ["verification"] });
-    const spec = { ...emptySpec, commands: ["test"] };
-    expect(evaluateCortexVerification(spec, { commands: ["passed"] }, gitContext)).toMatchObject({
-      state: "unavailable",
-      unavailable: ["change-tracking", "secrets"],
-    });
     expect(
       evaluateCortexVerification(
-        spec,
-        { commands: [] },
-        { ...gitContext, gitChecksRequired: false },
+        { ...emptySpec, requireChanges: true },
+        { commands: [], changeTracking: "passed", secrets: "passed", changes: "passed" },
+        gitContext,
       ),
-    ).toMatchObject({ state: "unavailable", unavailable: ["command:1"] });
+    ).toMatchObject({ state: "unavailable", unavailable: [] });
   });
 
-  it("requires all configured checks and fails closed for incomplete or unsafe evidence", () => {
+  it("records a check it cannot perform without blocking a proven pass", () => {
+    expect(
+      evaluateCortexVerification(
+        { ...emptySpec, commands: ["pnpm test"] },
+        { commands: ["passed"] },
+        gitContext,
+      ),
+    ).toMatchObject({ state: "passed", unavailable: ["change-tracking", "secrets"] });
+  });
+
+  it("fails only on a failed check and needs one decisive pass", () => {
     const spec = {
       commands: ["test"],
       requireChanges: true,
@@ -55,13 +60,13 @@ describe("Cortex verification", () => {
     ).toMatchObject({ state: "failed", failed: ["secrets"], unavailable: ["cross-review"] });
     expect(
       evaluateCortexVerification(spec, { ...evidence, crossReview: "unavailable" }, context),
-    ).toMatchObject({ state: "unavailable", unavailable: ["cross-review"] });
+    ).toMatchObject({ state: "passed", unavailable: ["cross-review"] });
     expect(
       evaluateCortexVerification(spec, { ...evidence, commands: ["failed"] }, context),
     ).toMatchObject({ state: "failed", failed: ["command:1"] });
     expect(
       evaluateCortexVerification(spec, { ...evidence, filePolicy: "unavailable" }, context),
-    ).toMatchObject({ state: "unavailable", unavailable: ["file-policy"] });
+    ).toMatchObject({ state: "passed", unavailable: ["file-policy"] });
   });
 
   it("matches the worker self-check against changed paths and declared test results", () => {

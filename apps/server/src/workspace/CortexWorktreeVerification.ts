@@ -1,17 +1,38 @@
-import type { CortexPlanTask } from "@t3tools/contracts";
+import type { CortexExecutionCommandFailure, CortexPlanTask } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ProcessRunner from "../processRunner.ts";
+import type { ProcessRunOutput } from "../processRunner.ts";
 import {
+  checkCortexSelfCheck,
   evaluateCortexVerification,
+  type CortexCheckStatus,
   type CortexVerificationEvidence,
 } from "./CortexVerification.ts";
 
 /** Bounds a pathological checkout instead of reading an unbounded status stream. */
 const MAX_CHANGED_PATHS = 2_000;
+// A plan declares its checks as command lines, so their budget has to be bounded here instead.
+const COMMAND_TIMEOUT = "10 minutes";
+const COMMAND_MAX_OUTPUT_BYTES = 1024 * 1024;
+// Failure text is stored on the attempt, so it is bounded rather than the whole build log.
+const COMMAND_FAILURE_OUTPUT_CHARS = 4_000;
+
+const failureOutput = (result: ProcessRunOutput): string => {
+  const text = (result.stderr.trim() === "" ? result.stdout : result.stderr).trim();
+  return text.length > COMMAND_FAILURE_OUTPUT_CHARS
+    ? text.slice(-COMMAND_FAILURE_OUTPUT_CHARS)
+    : text;
+};
+
+interface CortexCheckRun {
+  readonly status: CortexCheckStatus;
+  readonly failure?: Omit<CortexExecutionCommandFailure, "check">;
+}
 
 interface StatusEntry {
   /** The two-letter `git status --porcelain=v1` state, e.g. `" M"`. */
@@ -91,10 +112,13 @@ export class CortexWorktreeVerification extends Context.Service<
     readonly inspect: (input: {
       readonly baseline: CortexWorktreeBaseline;
       readonly task: CortexPlanTask;
+      /** The turn's final assistant text; the self-check parser judges its claims, not its prose. */
+      readonly selfCheckOutput?: string;
     }) => Effect.Effect<{
       readonly evidence: CortexVerificationEvidence;
       readonly snapshot: CortexWorktreeSnapshot | null;
       readonly verdict: ReturnType<typeof evaluateCortexVerification>;
+      readonly commandFailures: ReadonlyArray<CortexExecutionCommandFailure>;
     }>;
   }
 >()("t3/workspace/CortexWorktreeVerification") {}
@@ -103,6 +127,17 @@ const make = Effect.gen(function* () {
   const runner = yield* ProcessRunner.ProcessRunner;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const platform = yield* HostProcess.Platform;
+  const environment = yield* HostProcess.Environment;
+
+  /** A plan declares its checks as shell command lines, not as an argv array. */
+  const shellInvocation = (command: string) =>
+    platform === "win32"
+      ? {
+          command: environment["ComSpec"] ?? environment["COMSPEC"] ?? "cmd.exe",
+          args: ["/d", "/s", "/c", command],
+        }
+      : { command: "/bin/sh", args: ["-c", command] };
 
   const git = Effect.fn("CortexWorktreeVerification.git")(
     function* (cwd: string, args: ReadonlyArray<string>, stdin?: string) {
@@ -330,12 +365,45 @@ const make = Effect.gen(function* () {
     Effect.orElseSucceed(() => null),
   );
 
+  /**
+   * Runs one of the plan's checks in the isolated worktree. A check that cannot be started is
+   * unavailable; one that starts and does not exit cleanly, or overruns its budget, failed.
+   */
+  const runCheck = Effect.fn("CortexWorktreeVerification.runCheck")(function* (
+    cwd: string,
+    command: string,
+  ): Effect.fn.Return<CortexCheckRun> {
+    const shell = shellInvocation(command);
+    const result = yield* runner
+      .run({
+        command: shell.command,
+        args: shell.args,
+        cwd,
+        timeout: COMMAND_TIMEOUT,
+        timeoutBehavior: "timedOutResult",
+        maxOutputBytes: COMMAND_MAX_OUTPUT_BYTES,
+        outputMode: "truncate",
+      })
+      .pipe(Effect.orElseSucceed(() => null));
+    if (result === null) return { status: "unavailable" };
+    if (!result.timedOut && result.code === 0) return { status: "passed" };
+    return {
+      status: "failed",
+      failure: {
+        command,
+        exitCode: result.code === null ? null : Number(result.code),
+        timedOut: result.timedOut,
+        output: failureOutput(result),
+      },
+    };
+  });
+
   const inspect: CortexWorktreeVerification["Service"]["inspect"] = Effect.fn(
     "CortexWorktreeVerification.inspect",
-  )(function* ({ baseline, task }) {
-    // Every check this service cannot perform itself stays unavailable: Git bookkeeping alone
-    // must never be reported as a completed verification.
-    const unavailable: CortexVerificationEvidence = {
+  )(function* ({ baseline, task, selfCheckOutput }) {
+    // Every check this service cannot perform itself stays unavailable, and Git bookkeeping alone
+    // is only supporting evidence, never a completed verification.
+    const blank: CortexVerificationEvidence = {
       commands: task.verification.map(() => "unavailable"),
       changeTracking: "unavailable",
       secrets: "unavailable",
@@ -345,33 +413,61 @@ const make = Effect.gen(function* () {
       ...(task.crossReview ? { crossReview: "unavailable" as const } : {}),
       ...(task.taskType === "research" ? { researchCitations: "unavailable" as const } : {}),
     };
+    const spec = {
+      commands: task.verification,
+      requireChanges: task.requireChanges,
+      selfCheck: task.selfCheck,
+      crossReview: task.crossReview,
+      researchCitations: task.taskType === "research",
+    };
+    const context = { gitChecksRequired: true, filePolicyConfigured: true } as const;
     const observation = yield* readStatus(baseline).pipe(Effect.orElseSucceed(() => null));
+    // Taken before the checks run: the self-check describes the turn's edits, and a check that
+    // writes build output must not be mistaken for one of them.
     const snapshot =
       observation === null ? null : yield* observe(baseline).pipe(Effect.orElseSucceed(() => null));
-    const evidence: CortexVerificationEvidence =
-      observation === null || snapshot === null
-        ? unavailable
-        : {
-            ...unavailable,
-            changeTracking: "passed",
-            ...(task.requireChanges
-              ? { changes: hasReliableChanges(observation.entries) ? "passed" : "failed" }
-              : {}),
-          };
+    if (observation === null || snapshot === null) {
+      return {
+        evidence: blank,
+        snapshot,
+        verdict: evaluateCortexVerification(spec, blank, context),
+        commandFailures: [],
+      };
+    }
+    const commands: CortexCheckStatus[] = [];
+    const commandFailures: CortexExecutionCommandFailure[] = [];
+    for (const [index, command] of task.verification.entries()) {
+      const run = yield* runCheck(observation.worktree, command);
+      commands.push(run.status);
+      if (run.failure !== undefined) {
+        commandFailures.push({ check: `command:${index + 1}`, ...run.failure });
+      }
+    }
+    const changedPaths = observation.entries.map((entry) => entry.path);
+    const evidence: CortexVerificationEvidence = {
+      commands,
+      changeTracking: "passed",
+      secrets: "unavailable",
+      filePolicy: "unavailable",
+      ...(task.requireChanges
+        ? { changes: hasReliableChanges(observation.entries) ? "passed" : "failed" }
+        : {}),
+      ...(task.selfCheck
+        ? {
+            selfCheck:
+              selfCheckOutput === undefined
+                ? ("unavailable" as const)
+                : checkCortexSelfCheck(selfCheckOutput, changedPaths).status,
+          }
+        : {}),
+      ...(task.crossReview ? { crossReview: "unavailable" as const } : {}),
+      ...(task.taskType === "research" ? { researchCitations: "unavailable" as const } : {}),
+    };
     return {
       evidence,
       snapshot,
-      verdict: evaluateCortexVerification(
-        {
-          commands: task.verification,
-          requireChanges: task.requireChanges,
-          selfCheck: task.selfCheck,
-          crossReview: task.crossReview,
-          researchCitations: task.taskType === "research",
-        },
-        evidence,
-        { gitChecksRequired: true, filePolicyConfigured: true },
-      ),
+      verdict: evaluateCortexVerification(spec, evidence, context),
+      commandFailures,
     };
   });
 

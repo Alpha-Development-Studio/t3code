@@ -1,4 +1,5 @@
 import {
+  CortexExecutionEndReason,
   CortexExecutionStatus,
   CortexPlanTask,
   type CortexPlanTask as CortexPlanTaskType,
@@ -25,6 +26,7 @@ const AttemptRow = Schema.Struct({
   approval_at: Schema.NullOr(Schema.String),
   verification_baseline_json: Schema.NullOr(Schema.String),
   verification_json: Schema.NullOr(Schema.String),
+  end_reason: Schema.NullOr(CortexExecutionEndReason),
   created_at: Schema.String,
   updated_at: Schema.String,
 });
@@ -84,7 +86,7 @@ export class CortexExecutionStore extends Context.Service<
       readonly projectId: string;
       readonly task: CortexPlanTaskType;
       readonly at: string;
-    }) => Effect.Effect<void, CortexExecutionStoreError>;
+    }) => Effect.Effect<void, CortexExecutionStoreError | CortexExecutionStateError>;
     readonly decide: (input: {
       readonly attemptId: string;
       readonly actor: string;
@@ -105,11 +107,14 @@ export class CortexExecutionStore extends Context.Service<
     readonly finishVerification: (input: {
       readonly attemptId: string;
       readonly at: string;
+      /** The turn's final assistant text, read by the server, for the self-check parser. */
+      readonly selfCheckOutput?: string;
     }) => Effect.Effect<void, CortexExecutionStoreError | CortexExecutionStateError>;
     readonly recoverInterrupted: (at: string) => Effect.Effect<number, CortexExecutionStoreError>;
     readonly interrupt: (input: {
       readonly attemptId: string;
       readonly at: string;
+      readonly reason: CortexExecutionEndReason;
     }) => Effect.Effect<void, CortexExecutionStoreError | CortexExecutionStateError>;
     readonly get: (
       attemptId: string,
@@ -154,18 +159,41 @@ const make = Effect.gen(function* () {
     Effect.mapError(error("list")),
   );
 
+  /** The partial unique index is the race-free guard; this read explains its rejection. */
+  const hasActiveAttempt = Effect.fn("CortexExecutionStore.hasActiveAttempt")(
+    function* (projectId: string, taskKey: string) {
+      const rows = yield* sql`SELECT attempt_id FROM cortex_execution_attempts
+        WHERE project_id = ${projectId} AND task_key = ${taskKey}
+          AND status IN ('awaiting_approval', 'approved', 'running', 'verifying')`;
+      return rows.length > 0;
+    },
+    Effect.mapError(error("read")),
+  );
+
   const create: CortexExecutionStore["Service"]["create"] = Effect.fn(
     "CortexExecutionStore.create",
-  )(
-    function* (input) {
-      const encodedTask = yield* encodeTask(input.task);
-      yield* sql`INSERT INTO cortex_execution_attempts
-        (attempt_id, project_id, task_key, task_json, status, created_at, updated_at)
-        VALUES (${input.attemptId}, ${input.projectId}, ${input.task.key}, ${encodedTask},
-          'awaiting_approval', ${input.at}, ${input.at})`;
-    },
-    Effect.mapError(error("create")),
-  );
+  )(function* (input) {
+    const encodedTask = yield* encodeTask(input.task).pipe(Effect.mapError(error("create")));
+    yield* sql`INSERT INTO cortex_execution_attempts
+      (attempt_id, project_id, task_key, task_json, status, created_at, updated_at)
+      VALUES (${input.attemptId}, ${input.projectId}, ${input.task.key}, ${encodedTask},
+        'awaiting_approval', ${input.at}, ${input.at})`.pipe(
+      Effect.mapError(error("create")),
+      Effect.catchTags({
+        CortexExecutionStoreError: (cause) =>
+          hasActiveAttempt(input.projectId, input.task.key).pipe(
+            Effect.flatMap(
+              (
+                active,
+              ): Effect.Effect<never, CortexExecutionStoreError | CortexExecutionStateError> =>
+                active
+                  ? Effect.fail(new CortexExecutionStateError({ operation: "create" }))
+                  : Effect.fail(cause),
+            ),
+          ),
+      }),
+    );
+  });
 
   const decide: CortexExecutionStore["Service"]["decide"] = Effect.fn(
     "CortexExecutionStore.decide",
@@ -282,7 +310,11 @@ const make = Effect.gen(function* () {
     const startedFrom = yield* decodeSnapshot(attempt.verification_baseline_json).pipe(
       Effect.mapError(error("finish verification")),
     );
-    const { evidence, snapshot } = yield* verifier.inspect({ baseline, task: attempt.task });
+    const { evidence, snapshot, commandFailures } = yield* verifier.inspect({
+      baseline,
+      task: attempt.task,
+      ...(input.selfCheckOutput === undefined ? {} : { selfCheckOutput: input.selfCheckOutput }),
+    });
     // The worktree must still hold exactly what was observed when verification started. A worker
     // or another process editing files mid-check makes every result from this pass unusable.
     const stable =
@@ -308,8 +340,10 @@ const make = Effect.gen(function* () {
     const verdict = {
       failed: evaluated.failed,
       unavailable: [...new Set(unavailable)],
-      state:
-        evaluated.failed.length > 0 ? "failed" : unavailable.length > 0 ? "unavailable" : "passed",
+      // An unavailable check no longer decides the outcome, but a worktree that moved under the
+      // checks invalidates an otherwise proven pass.
+      state: evaluated.state === "passed" && !stable ? "unavailable" : evaluated.state,
+      ...(commandFailures.length === 0 ? {} : { commandFailures }),
     } as const;
     const result = yield* encodeVerification({
       evidence: stable ? evidence : { ...evidence, changeTracking: "unavailable" },
@@ -340,8 +374,8 @@ const make = Effect.gen(function* () {
     "CortexExecutionStore.recoverInterrupted",
   )(
     function* (at) {
-      const rows =
-        yield* sql`UPDATE cortex_execution_attempts SET status = 'interrupted', updated_at = ${at}
+      const rows = yield* sql`UPDATE cortex_execution_attempts SET status = 'interrupted',
+        end_reason = 'server_restart', updated_at = ${at}
         WHERE status IN ('awaiting_approval', 'approved', 'running', 'verifying') RETURNING attempt_id`;
       return rows.length;
     },
@@ -352,7 +386,7 @@ const make = Effect.gen(function* () {
     "CortexExecutionStore.interrupt",
   )(function* (input) {
     const rows = yield* sql`UPDATE cortex_execution_attempts SET status = 'interrupted',
-        updated_at = ${input.at}
+        end_reason = ${input.reason}, updated_at = ${input.at}
         WHERE attempt_id = ${input.attemptId} AND status IN ('running', 'verifying')
         RETURNING attempt_id`.pipe(Effect.mapError(error("interrupt")));
     if (rows.length !== 1) return yield* new CortexExecutionStateError({ operation: "interrupt" });
