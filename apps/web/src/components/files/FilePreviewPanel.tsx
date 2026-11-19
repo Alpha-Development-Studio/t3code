@@ -1,4 +1,7 @@
+import { useRouter } from "@tanstack/react-router";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { DownloadIcon, CopyIcon, CheckIcon, Code2Icon, EyeIcon, Table2Icon } from "lucide-react";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { m, type MessageResolver } from "~/i18n/messages";
@@ -13,7 +16,12 @@ import {
   type ScopedThreadRef,
 } from "@t3tools/contracts";
 import { filePreviewDelimiter } from "@t3tools/shared/delimitedPreview";
-import { AuthFilesystemWriteScope } from "@t3tools/contracts";
+import {
+  AuthFilesystemWriteScope,
+  AuthOrchestrationOperateScope,
+  cortexDependencyEligibleTaskKeys,
+  ThreadId,
+} from "@t3tools/contracts";
 import {
   isWorkspaceAudioPreviewPath,
   isWorkspaceImagePreviewPath,
@@ -88,6 +96,11 @@ import { previewEnvironment } from "~/state/preview";
 import { serverEnvironment } from "~/state/server";
 import { useEnvironmentScope } from "~/state/session";
 import { useAtomCommand } from "~/state/use-atom-command";
+import { useEnvironmentSettings } from "~/hooks/useSettings";
+import { useProject } from "~/state/entities";
+import { shellEnvironment } from "~/state/shell";
+import { buildThreadRouteParams } from "~/threadRoutes";
+import { projectEnvironment } from "~/state/projects";
 import { useAtomQueryRunner } from "~/state/use-atom-query-runner";
 
 import { AttachmentFilePreview } from "./AttachmentFilePreview";
@@ -138,6 +151,7 @@ import {
   getProjectFileContents,
   getProjectFileQueryAtom,
   setProjectFileQueryData,
+  useProjectCortexExecutionsQuery,
   useProjectFileQuery,
 } from "./projectFilesQueryState";
 
@@ -1223,6 +1237,10 @@ export default function FilePreviewPanel({
   const fileAccess = useFilesystemReadAccess(environmentId, m);
   const { canReadFiles } = fileAccess;
   const canWriteFiles = useEnvironmentScope(environmentId, AuthFilesystemWriteScope);
+  const canApproveCortexExecutions = useEnvironmentScope(
+    environmentId,
+    AuthOrchestrationOperateScope,
+  );
   const file = useProjectFileQuery(
     environmentId,
     cwd,
@@ -1230,6 +1248,48 @@ export default function FilePreviewPanel({
     attachment === undefined && relativePath !== null,
     m,
   );
+  const cortexExecutions = useProjectCortexExecutionsQuery(
+    environmentId,
+    projectId,
+    relativePath === ".cortex/plan.md" && file.data?.cortexPlan !== undefined,
+    m,
+  );
+  const cortexAttemptsByTask = new Map(
+    cortexExecutions.attempts.map((attempt) => [attempt.taskKey, attempt] as const),
+  );
+  const canRevealCortexWorktree =
+    canApproveCortexExecutions && availableEditors.includes("file-manager");
+  const cortexAttemptIsActive = cortexExecutions.attempts.some(
+    (attempt) =>
+      attempt.status === "approved" ||
+      attempt.status === "running" ||
+      attempt.status === "verifying",
+  );
+  const refreshCortexExecutions = cortexExecutions.refresh;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- polls the attempt list while a Cortex attempt is active so its status changes without reopening the file
+  useEffect(() => {
+    if (!cortexAttemptIsActive) return;
+    const timer = window.setInterval(refreshCortexExecutions, 5_000);
+    return () => window.clearInterval(timer);
+  }, [cortexAttemptIsActive, refreshCortexExecutions]);
+  const [approvingCortexAttemptId, setApprovingCortexAttemptId] = useState<string | null>(null);
+  const [rejectingCortexAttemptId, setRejectingCortexAttemptId] = useState<string | null>(null);
+  const [startingCortexAttemptId, setStartingCortexAttemptId] = useState<string | null>(null);
+  const [cancellingCortexAttemptId, setCancellingCortexAttemptId] = useState<string | null>(null);
+  const [startCortexError, setStartCortexError] = useState<string | null>(null);
+  const router = useRouter();
+  const project = useProject(
+    projectId === undefined ? null : scopeProjectRef(environmentId, projectId),
+  );
+  const settings = useEnvironmentSettings(environmentId);
+  const openInEditor = useAtomCommand(shellEnvironment.openInEditor);
+  const launchCortexAttemptThread = useAtomCommand(projectEnvironment.launchCortexAttemptThread);
+  const approveCortexExecution = useAtomCommand(projectEnvironment.approveCortexExecution);
+  const startCortexExecution = useAtomCommand(projectEnvironment.startCortexExecution);
+  const cancelCortexExecution = useAtomCommand(projectEnvironment.cancelCortexExecution);
+  const dependencyEligibleTaskKeys = file.data?.cortexPlan
+    ? cortexDependencyEligibleTaskKeys(file.data.cortexPlan)
+    : undefined;
   const [fileRefreshRevision, setFileRefreshRevision] = useState(0);
   const attemptedPath = file.readError?.resolvedPath ?? file.readError?.operationPath;
   // Folder links fail file reads; retain mutation refresh to detect conversion to files. Host folders own
@@ -1585,6 +1645,328 @@ export default function FilePreviewPanel({
             { count: file.data.byteLength, formatted: file.data.byteLength.toLocaleString() },
           )}
         </div>
+      ) : null}
+      {relativePath === ".cortex/plan.md" &&
+      file.data &&
+      !file.data.cortexPlan &&
+      !getOptimisticProjectFileQueryData(environmentId, cwd, relativePath) ? (
+        <div className="shrink-0 border-b px-3 py-2 text-xs text-muted-foreground">
+          <T>Plan preview is unavailable. The server may be older or the file may be too large.</T>
+        </div>
+      ) : null}
+      {relativePath === ".cortex/plan.md" && file.data?.cortexPlan ? (
+        <details className="max-h-56 shrink-0 overflow-auto border-b px-3 py-2 text-xs">
+          <summary className="cursor-pointer font-medium">
+            {gt("Cortex plan preview: {open} open, {completed} completed", {
+              open: file.data.cortexPlan.tasks.length,
+              completed: file.data.cortexPlan.completed.length,
+            })}
+          </summary>
+          <p className="mt-1 text-muted-foreground">
+            {gt("This preview does not run tasks or verification commands.")}
+          </p>
+          <p className="mt-1">
+            {gt(
+              "Dependency eligibility reflects checked tasks in this plan only; it does not establish readiness to execute.",
+            )}
+          </p>
+          <p className="mt-1">
+            {gt(
+              "Approval records a decision on this server. Provider routing and execution are not part of this preview.",
+            )}
+          </p>
+          <p className="mt-1">
+            {gt(
+              "Verification requirements come from the plan; their availability has not been checked.",
+            )}
+          </p>
+          {file.data.cortexPlan.validationError ? (
+            <p className="mt-1 text-destructive">{file.data.cortexPlan.validationError}</p>
+          ) : null}
+          {file.data.cortexPlan.warnings.map((warning) => (
+            <p className="mt-1 text-warning-foreground" key={warning}>
+              {warning}
+            </p>
+          ))}
+          {cortexExecutions.error ? (
+            <p className="mt-1 text-destructive">{cortexExecutions.error}</p>
+          ) : null}
+          {!file.data.cortexPlan.validationError ? (
+            dependencyEligibleTaskKeys ? (
+              <p className="mt-1">
+                {gt("Dependency-eligible tasks (priority order)")}:{" "}
+                {dependencyEligibleTaskKeys.length > 0
+                  ? dependencyEligibleTaskKeys.join(", ")
+                  : gt("None")}
+              </p>
+            ) : (
+              <p className="mt-1">
+                {gt("Dependency eligibility is unavailable. The server may need an update.")}
+              </p>
+            )
+          ) : null}
+          <ul className="mt-2 space-y-1">
+            {file.data.cortexPlan.tasks.map((task) => (
+              <li key={task.key} className="break-words">
+                <span className="font-medium">
+                  {task.key}: {task.title}
+                </span>
+                {task.dependsOn.length > 0
+                  ? ` · ${gt("Dependencies")}: ${task.dependsOn.join(", ")}`
+                  : ""}
+                {` · ${gt("Impact")}: ${task.impact}`}
+                <div>
+                  {gt("Type")}: {task.taskType}
+                </div>
+                <div>
+                  {gt("Task")}: {task.prompt}
+                </div>
+                {task.verificationStatus === "not-configured" ? (
+                  <div>{gt("No verification configured. This task will need review.")}</div>
+                ) : task.verificationStatus === "not-run" ? (
+                  <div>{gt("Verification is configured but has not run.")}</div>
+                ) : null}
+                {task.verification.map((command) => (
+                  <div key={command} className="font-mono">
+                    {gt("Verify")}: {command}
+                  </div>
+                ))}
+                {task.selfCheck ? <div>{gt("Self-check required")}</div> : null}
+                {task.requireChanges ? <div>{gt("File changes required")}</div> : null}
+                {task.crossReview ? <div>{gt("Cross-review requested")}</div> : null}
+                {task.taskType === "research" ? (
+                  <div>{gt("Research citations required")}</div>
+                ) : null}
+                {(() => {
+                  const attempt = cortexAttemptsByTask.get(task.key);
+                  if (!attempt) return null;
+                  const commandFailures = attempt.verification?.commandFailures ?? [];
+                  return (
+                    <div className="mt-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span>
+                          {gt("Status")}: {attempt.status.replaceAll("_", " ")}
+                        </span>
+                        {attempt.status === "awaiting_approval" &&
+                        canApproveCortexExecutions &&
+                        projectId !== undefined ? (
+                          <button
+                            type="button"
+                            className="rounded border px-2 py-0.5 text-2xs hover:bg-muted disabled:opacity-50"
+                            disabled={approvingCortexAttemptId === attempt.attemptId}
+                            onClick={() => {
+                              if (projectId === undefined) return;
+                              setApprovingCortexAttemptId(attempt.attemptId);
+                              void approveCortexExecution({
+                                environmentId,
+                                input: { projectId, attemptId: attempt.attemptId },
+                              }).finally(() => setApprovingCortexAttemptId(null));
+                            }}
+                          >
+                            {approvingCortexAttemptId === attempt.attemptId
+                              ? gt("Approving...")
+                              : gt("Approve")}
+                          </button>
+                        ) : null}
+                        {attempt.status === "awaiting_approval" &&
+                        canApproveCortexExecutions &&
+                        projectId !== undefined ? (
+                          <button
+                            type="button"
+                            className="rounded border px-2 py-0.5 text-2xs hover:bg-muted disabled:opacity-50"
+                            disabled={rejectingCortexAttemptId === attempt.attemptId}
+                            onClick={() => {
+                              if (projectId === undefined) return;
+                              setRejectingCortexAttemptId(attempt.attemptId);
+                              void approveCortexExecution({
+                                environmentId,
+                                input: { projectId, attemptId: attempt.attemptId, approved: false },
+                              }).finally(() => setRejectingCortexAttemptId(null));
+                            }}
+                          >
+                            {rejectingCortexAttemptId === attempt.attemptId
+                              ? gt("Rejecting...")
+                              : gt("Reject")}
+                          </button>
+                        ) : null}
+                        {attempt.status === "approved" &&
+                        canApproveCortexExecutions &&
+                        projectId !== undefined ? (
+                          <button
+                            type="button"
+                            className="rounded border px-2 py-0.5 text-2xs hover:bg-muted disabled:opacity-50"
+                            disabled={startingCortexAttemptId === attempt.attemptId}
+                            onClick={() => {
+                              if (projectId === undefined) return;
+                              const resolved = resolveProjectSettings(settings, projectId, project);
+                              const modelSelection = resolved.settings.defaultModelSelection;
+                              if (modelSelection === null) {
+                                setStartCortexError(
+                                  gt("Set a default model for this project first."),
+                                );
+                                return;
+                              }
+                              setStartCortexError(null);
+                              setStartingCortexAttemptId(attempt.attemptId);
+                              void (async () => {
+                                const launched = await launchCortexAttemptThread({
+                                  environmentId,
+                                  input: {
+                                    projectId,
+                                    title: `${gt("Cortex")}: ${task.title}`,
+                                    modelSelection,
+                                    runtimeMode: resolved.settings.defaultRuntimeMode,
+                                  },
+                                });
+                                if (launched._tag !== "Success") {
+                                  if (!isAtomCommandInterrupted(launched)) {
+                                    const cause = squashAtomCommandFailure(launched);
+                                    setStartCortexError(
+                                      cause instanceof Error
+                                        ? cause.message
+                                        : gt("Could not launch a thread for this attempt."),
+                                    );
+                                  }
+                                  return;
+                                }
+                                const started = await startCortexExecution({
+                                  environmentId,
+                                  input: {
+                                    projectId,
+                                    attemptId: attempt.attemptId,
+                                    threadId: launched.value.threadId,
+                                  },
+                                });
+                                if (
+                                  started._tag === "Failure" &&
+                                  !isAtomCommandInterrupted(started)
+                                ) {
+                                  const cause = squashAtomCommandFailure(started);
+                                  setStartCortexError(
+                                    cause instanceof Error
+                                      ? cause.message
+                                      : gt("Could not start this attempt."),
+                                  );
+                                }
+                              })().finally(() => setStartingCortexAttemptId(null));
+                            }}
+                          >
+                            {startingCortexAttemptId === attempt.attemptId
+                              ? gt("Starting...")
+                              : gt("Start")}
+                          </button>
+                        ) : null}
+                        {(attempt.status === "running" || attempt.status === "verifying") &&
+                        canApproveCortexExecutions &&
+                        projectId !== undefined ? (
+                          <button
+                            type="button"
+                            className="rounded border px-2 py-0.5 text-2xs hover:bg-muted disabled:opacity-50"
+                            disabled={cancellingCortexAttemptId === attempt.attemptId}
+                            onClick={() => {
+                              if (projectId === undefined) return;
+                              setCancellingCortexAttemptId(attempt.attemptId);
+                              void cancelCortexExecution({
+                                environmentId,
+                                input: { projectId, attemptId: attempt.attemptId },
+                              }).finally(() => setCancellingCortexAttemptId(null));
+                            }}
+                          >
+                            {cancellingCortexAttemptId === attempt.attemptId
+                              ? gt("Stopping...")
+                              : gt("Cancel")}
+                          </button>
+                        ) : null}
+                      </div>
+                      {attempt.approvalBy !== null && attempt.approvalAt !== null ? (
+                        <div>
+                          {gt("Decided by {actor}", { actor: attempt.approvalBy })}{" "}
+                          <time dateTime={attempt.approvalAt}>
+                            {new Date(attempt.approvalAt).toLocaleString()}
+                          </time>
+                        </div>
+                      ) : null}
+                      {startCortexError ? (
+                        <div className="text-destructive">{startCortexError}</div>
+                      ) : null}
+                      {attempt.endReason ? (
+                        <div>
+                          {gt("Ended")}: {attempt.endReason.replaceAll("_", " ")}
+                        </div>
+                      ) : null}
+                      {attempt.threadId !== null || attempt.worktreePath !== null ? (
+                        <div className="flex flex-wrap items-center gap-2">
+                          {attempt.threadId !== null ? (
+                            <button
+                              type="button"
+                              className="underline underline-offset-2"
+                              onClick={() => {
+                                if (attempt.threadId === null) return;
+                                void router.navigate({
+                                  to: "/$environmentId/$threadId",
+                                  params: buildThreadRouteParams(
+                                    scopeThreadRef(environmentId, ThreadId.make(attempt.threadId)),
+                                  ),
+                                });
+                              }}
+                            >
+                              {gt("Open thread")}
+                            </button>
+                          ) : null}
+                          {attempt.worktreePath === null ? null : canRevealCortexWorktree ? (
+                            <button
+                              type="button"
+                              className="break-all font-mono underline underline-offset-2"
+                              onClick={() => {
+                                if (attempt.worktreePath === null) return;
+                                void openInEditor({
+                                  environmentId,
+                                  input: { cwd: attempt.worktreePath, editor: "file-manager" },
+                                });
+                              }}
+                            >
+                              {attempt.worktreePath}
+                            </button>
+                          ) : (
+                            <span className="break-all font-mono">{attempt.worktreePath}</span>
+                          )}
+                        </div>
+                      ) : null}
+                      {commandFailures.length > 0 ? (
+                        <div className="space-y-1">
+                          <div className="font-medium">{gt("Verification failures")}</div>
+                          {commandFailures.map((failure) => (
+                            <div
+                              key={`${failure.check}:${failure.command}`}
+                              className="rounded border p-1.5"
+                            >
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-mono">{failure.check}</span>
+                                <span className="break-all font-mono">{failure.command}</span>
+                                <span>
+                                  {failure.timedOut
+                                    ? gt("Timed out")
+                                    : gt("Exit code: {code}", {
+                                        code: String(failure.exitCode ?? "?"),
+                                      })}
+                                </span>
+                              </div>
+                              {failure.output ? (
+                                <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap break-words font-mono text-2xs">
+                                  {failure.output}
+                                </pre>
+                              ) : null}
+                            </div>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })()}
+              </li>
+            ))}
+          </ul>
+        </details>
       ) : null}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <div

@@ -2,7 +2,10 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import { msg } from "gt-react";
 import {
+  type CortexExecutionAttemptSummary,
   type EnvironmentId,
+  type ProjectCortexExecutionsResult,
+  type ProjectId,
   type ProjectListEntriesResult,
   ProjectReadFileError,
   type ProjectReadFileResult,
@@ -27,6 +30,10 @@ const EMPTY_PROJECT_ENTRIES_QUERY_ATOM = Atom.make(
 const EMPTY_PROJECT_FILE_QUERY_ATOM = Atom.make(
   AsyncResult.initial<ProjectReadFileResult, never>(false),
 ).pipe(Atom.withLabel("project-file-query:empty"));
+const EMPTY_CORTEX_EXECUTIONS_QUERY_ATOM = Atom.make(
+  AsyncResult.initial<ProjectCortexExecutionsResult, never>(false),
+).pipe(Atom.withLabel("project-cortex-executions-query:empty"));
+const EMPTY_CORTEX_ATTEMPTS: ReadonlyArray<CortexExecutionAttemptSummary> = [];
 export function optimisticFileAtom(
   environmentId: EnvironmentId,
   cwd: string,
@@ -81,6 +88,33 @@ export function getProjectFileQueryAtom(
       ...(relativePath === T3_PROJECT_FILE_NAME ? { allowMissing: true } : {}),
     },
   });
+}
+
+export function useProjectCortexExecutionsQuery(
+  environmentId: EnvironmentId,
+  projectId: ProjectId | undefined,
+  enabled = true,
+  resolve: MessageResolver = m,
+) {
+  const fileAccess = useFilesystemReadAccess(environmentId, resolve);
+  const canQuery = enabled && projectId !== undefined && fileAccess.canReadFiles;
+  const atom = canQuery
+    ? projectEnvironment.listCortexExecutions({ environmentId, input: { projectId } })
+    : EMPTY_CORTEX_EXECUTIONS_QUERY_ATOM;
+  const result = useAtomValue(atom);
+  const refreshAtom = useAtomRefresh(atom);
+  const data = AsyncResult.getOrElse(result, () => null);
+  return {
+    attempts: data?.attempts ?? EMPTY_CORTEX_ATTEMPTS,
+    error:
+      !enabled || projectId === undefined || fileAccess.isPending
+        ? null
+        : canQuery
+          ? errorMessage(failureCause(result), resolve)
+          : (fileAccess.error ?? resolve(msg("This connection cannot read host files."))),
+    isPending: enabled && projectId !== undefined && (fileAccess.isPending || result.waiting),
+    refresh: () => refreshAtom(),
+  };
 }
 
 export function setProjectFileQueryData(

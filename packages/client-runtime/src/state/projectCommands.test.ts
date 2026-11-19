@@ -48,6 +48,12 @@ const PROJECT = {
 
 const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
   const metadataRequests: string[][] = [];
+  const cancelRequests: Array<{ projectId: ProjectId; attemptId: string }> = [];
+  const startRequests: Array<{
+    projectId: ProjectId;
+    attemptId: string;
+    threadId: string;
+  }> = [];
   const file = { byteLength: 5 };
   const readResponse = {
     wait: Effect.void as Effect.Effect<void, ProjectReadFileError>,
@@ -83,6 +89,48 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
             Effect.sync(() => {
               file.byteLength = 10;
               return { relativePath: "foo" };
+            }),
+          [WS_METHODS.projectsCortexStartExecution]: (input: {
+            projectId: ProjectId;
+            attemptId: string;
+            threadId: string;
+          }) =>
+            Effect.sync(() => {
+              startRequests.push(input);
+              return {
+                attempt: {
+                  attemptId: input.attemptId,
+                  taskKey: "P1",
+                  status: "running" as const,
+                  threadId: input.threadId,
+                  worktreePath: "/repo/.worktrees/p1",
+                  approvalBy: "owner",
+                  approvalAt: "2026-01-01T00:00:00.000Z",
+                  createdAt: "2026-01-01T00:00:00.000Z",
+                  updatedAt: "2026-01-01T00:01:00.000Z",
+                },
+              };
+            }),
+          [WS_METHODS.projectsCortexCancelExecution]: (input: {
+            projectId: ProjectId;
+            attemptId: string;
+          }) =>
+            Effect.sync(() => {
+              cancelRequests.push(input);
+              return {
+                attempt: {
+                  attemptId: input.attemptId,
+                  taskKey: "P1",
+                  status: "interrupted" as const,
+                  threadId: null,
+                  worktreePath: null,
+                  approvalBy: null,
+                  approvalAt: null,
+                  createdAt: "2026-01-01T00:00:00.000Z",
+                  updatedAt: "2026-01-01T00:01:00.000Z",
+                  endReason: "cancelled" as const,
+                },
+              };
             }),
           [WS_METHODS.filesystemGetMetadata]: (input: { paths: string[] }) =>
             Effect.sync(() => {
@@ -143,7 +191,16 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
   const openScratch = Effect.promise(() =>
     commands.openScratch.run(registry, { environmentId: ENVIRONMENT_ID, input: {} }),
   );
-  return { registry, storedProject, openScratch, commands, metadataRequests, readResponse };
+  return {
+    registry,
+    storedProject,
+    openScratch,
+    commands,
+    metadataRequests,
+    cancelRequests,
+    startRequests,
+    readResponse,
+  };
 });
 
 describe("writeFile metadata", () => {
@@ -359,6 +416,50 @@ describe("writeFile metadata", () => {
         "/repo/foo",
         "/repo/./foo",
       ]);
+    }),
+  );
+});
+
+describe("startCortexExecution", () => {
+  it.effect("sends the start RPC with the attempt's thread", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const result = yield* Effect.promise(() =>
+        h.commands.startCortexExecution.run(h.registry, {
+          environmentId: ENVIRONMENT_ID,
+          input: {
+            projectId: PROJECT_ID,
+            attemptId: "attempt-1",
+            threadId: ThreadId.make("thread-1"),
+          },
+        }),
+      );
+      expect(h.startRequests).toEqual([
+        { projectId: PROJECT_ID, attemptId: "attempt-1", threadId: "thread-1" },
+      ]);
+      expect(result).toMatchObject({
+        _tag: "Success",
+        value: { attempt: { attemptId: "attempt-1", status: "running" } },
+      });
+    }),
+  );
+});
+
+describe("cancelCortexExecution", () => {
+  it.effect("sends the cancel RPC and returns the cancelled attempt", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const result = yield* Effect.promise(() =>
+        h.commands.cancelCortexExecution.run(h.registry, {
+          environmentId: ENVIRONMENT_ID,
+          input: { projectId: PROJECT_ID, attemptId: "attempt-1" },
+        }),
+      );
+      expect(h.cancelRequests).toEqual([{ projectId: PROJECT_ID, attemptId: "attempt-1" }]);
+      expect(result).toMatchObject({
+        _tag: "Success",
+        value: { attempt: { attemptId: "attempt-1", endReason: "cancelled" } },
+      });
     }),
   );
 });
