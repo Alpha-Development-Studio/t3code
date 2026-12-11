@@ -212,6 +212,7 @@ function resolveThreadMode(
 
 interface ScheduledTaskRow {
   readonly task_id: string;
+  readonly bot_template: string | null;
   readonly title: string;
   readonly prompt: string;
   readonly enabled: number;
@@ -401,6 +402,7 @@ const decodeRow = Effect.fnUntraced(
     const modelSelection = yield* decodeModelSelectionJson(row.model_selection_json);
     return yield* decodeTask({
       id: row.task_id,
+      ...(row.bot_template == null ? {} : { botTemplate: row.bot_template }),
       title: row.title,
       prompt: row.prompt,
       enabled: row.enabled === 1,
@@ -525,6 +527,7 @@ export const layer = Layer.effect(
       sql<ScheduledTaskRow>`
       SELECT
         task_id,
+        bot_template,
         title,
         prompt,
         enabled,
@@ -567,6 +570,7 @@ export const layer = Layer.effect(
       sql<ScheduledTaskRow>`
       SELECT
         task_id,
+        bot_template,
         title,
         prompt,
         enabled,
@@ -645,6 +649,7 @@ export const layer = Layer.effect(
       sql<{ task_id: string }>`
         INSERT INTO scheduled_tasks (
           task_id,
+          bot_template,
           title,
           prompt,
           enabled,
@@ -670,6 +675,7 @@ export const layer = Layer.effect(
         )
         SELECT
           ${task.id},
+          ${task.botTemplate ?? null},
           ${task.title},
           ${task.prompt},
           ${task.enabled ? 1 : 0},
@@ -1440,7 +1446,16 @@ export const layer = Layer.effect(
       // keep their run history, and so real load failures propagate instead
       // of silently resetting an existing row.
       const existingTask = yield* findTask(id);
-      const threadMode = resolveThreadMode(input, existingTask);
+      const botTemplate = existingTask === null ? input.botTemplate : existingTask.botTemplate;
+      if (
+        botTemplate !== undefined &&
+        input.threadMode !== undefined &&
+        input.threadMode !== "continue"
+      ) {
+        return yield* taskError("Bots must continue in one conversation.", { taskId: id });
+      }
+      const threadMode =
+        botTemplate === undefined ? resolveThreadMode(input, existingTask) : "continue";
       const keptThreadId = input.threadId ?? existingTask?.threadId ?? null;
       // A bound thread belongs to its project, so moving the task leaves it for a new one.
       const movedOffThread =
@@ -1546,6 +1561,7 @@ export const layer = Layer.effect(
         yield* requireFutureOnce({ enabled: input.enabled, schedule }, now, id);
       const task: ScheduledTask = {
         id,
+        ...(botTemplate === undefined ? {} : { botTemplate }),
         title: input.title,
         prompt: input.prompt,
         enabled: input.enabled,

@@ -36,7 +36,7 @@ const make = Effect.gen(function* () {
     task: OrchestrationV2Subagent,
     request: OrchestrationV2RuntimeRequest,
   ) {
-    if (task.childThreadId === null) return;
+    if (task.childThreadId === null || task.completionDelivery?.state === "disposed") return;
     const key = `${task.threadId}:${request.id}`;
     const label = reportLabel(task.title?.trim() || task.prompt);
     const situation =

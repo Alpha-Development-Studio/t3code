@@ -47,6 +47,7 @@ vi.mock(import("../../state/use-atom-command"), async (original) => ({
 }));
 
 import { AcpRegistrySearchStep, useAcpRegistrySearch } from "./AcpRegistrySearchStep";
+import type { DevinAcpProfile } from "./AddProviderInstanceDialog.logic";
 
 const environmentId = EnvironmentId.make("remote-device");
 const gemini: AcpRegistrySearchAgent = {
@@ -66,9 +67,11 @@ const gemini: AcpRegistrySearchAgent = {
 function Step({
   configured = false,
   onPrepared = vi.fn(),
+  onLocalConfiguration,
 }: {
   readonly configured?: boolean;
   readonly onPrepared?: (agent: AcpRegistrySearchAgent) => void;
+  readonly onLocalConfiguration?: (profile?: DevinAcpProfile) => void;
 }) {
   const registry = useAcpRegistrySearch(environmentId, true);
   return (
@@ -87,6 +90,7 @@ function Step({
       }
       onPrepared={onPrepared}
       onManualConfiguration={vi.fn()}
+      {...(onLocalConfiguration ? { onLocalConfiguration } : {})}
     />
   );
 }
@@ -103,6 +107,17 @@ function setup() {
     value: { agentId: "gemini", version: "1.2.3", distribution: "npx", prepared: true },
   });
 }
+
+it("can choose an installed Devin agent when the registry is offline", async () => {
+  setup();
+  state.error = "Registry unavailable";
+  const choose = vi.fn();
+  await using screen = await render(<Step onLocalConfiguration={choose} />);
+  await screen.getByRole("button", { name: "Installed Devin CLI" }).click();
+  await screen.getByRole("menuitem", { name: "review", exact: true }).click();
+  expect(choose).toHaveBeenCalledWith("review");
+  expect(state.prepare).not.toHaveBeenCalled();
+});
 
 it("rechecks the grant before preparing an agent", async () => {
   setup();
@@ -134,7 +149,7 @@ it("bounds pasted registry searches before debounce and submission", async () =>
   await expect.element(searchbox).toHaveValue("agent".repeat(24));
 });
 
-it("leaves out Registry agents that T3 Code supports as their own providers", async () => {
+it("leaves out Registry agents that AlphaCode supports as their own providers", async () => {
   setup();
   state.result = { agents: [gemini, { ...gemini, id: "codex-acp", name: "Codex" }] };
   await using _screen = await render(<Step />);

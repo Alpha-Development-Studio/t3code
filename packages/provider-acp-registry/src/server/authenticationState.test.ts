@@ -35,6 +35,19 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ACP sign-in conf
       yield* recreated.set(false);
       const restarted = yield* makeAcpRegistryAuthenticationState(input);
       assert.isFalse(yield* restarted.get);
+      const cli = {
+        ...settings,
+        source: "local" as const,
+        commandPath: "devin",
+        commandArgs: ["acp"],
+      };
+      const standalone = yield* makeAcpRegistryAuthenticationState({ ...input, settings: cli });
+      yield* standalone.set(true);
+      const desktop = yield* makeAcpRegistryAuthenticationState({
+        ...input,
+        settings: { ...cli, preferDevinDesktopCli: true },
+      });
+      assert.isFalse(yield* desktop.get);
     }),
   );
 

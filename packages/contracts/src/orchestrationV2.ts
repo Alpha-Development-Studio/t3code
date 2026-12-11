@@ -3623,6 +3623,19 @@ export type OrchestrationV2Command = typeof OrchestrationV2Command.Type;
 
 // Excluded from dispatchCommand so only the server can send these.
 const OrchestrationV2InternalCommand = Schema.Union([
+  // A server-owned review consumes the result itself, after its worker's run has ended.
+  Schema.Struct({
+    type: Schema.Literal("delegated_task.review.request"),
+    commandId: CommandId,
+    projectId: ProjectId,
+    worktreePath: TrimmedNonEmptyString,
+    parentThreadId: ThreadId,
+    parentRunId: RunId,
+    parentNodeId: NodeId,
+    task: TrimmedNonEmptyString,
+    title: TrimmedNonEmptyString,
+    modelSelection: ModelSelection,
+  }),
   // Guest share commands the server issues after checking T3 Connect and the guest token.
   Schema.Struct({
     type: Schema.Literal("thread.guest-share.open"),

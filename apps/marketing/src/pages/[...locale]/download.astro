@@ -5,7 +5,7 @@ import iconStable from "../../assets/icon.webp";
 import iconNightly from "../../assets/icon-nightly.webp";
 import Layout from "../../layouts/Layout.astro";
 import { RELEASES_URL } from "../../lib/releases";
-import { ANDROID_PLAY_STORE_URL, IOS_APP_STORE_URL } from "../../lib/site";
+import { ALPHACODE_BUILD_GUIDE_URL, ANDROID_PLAY_STORE_URL, IOS_APP_STORE_URL } from "../../lib/site";
 import { breadcrumbJsonLd, softwareJsonLd } from "../../lib/seo";
 import { messagesFor } from "../../i18n";
 import { localeStaticPaths, localizedHref, templateParts } from "../../i18n/locales";
@@ -30,7 +30,7 @@ const imageProps = {
   jsonLd={[
     softwareJsonLd(messagesFor(locale).layout.defaultDescription),
     breadcrumbJsonLd([
-      { name: "T3 Code", path: localizedHref(locale, "/") },
+      { name: "AlphaCode", path: localizedHref(locale, "/") },
       { name: t.breadcrumb, path: localizedHref(locale, "/download") },
     ]),
   ]}
@@ -53,6 +53,9 @@ const imageProps = {
         </span>
         <h1 class="heading">{t.heading}</h1>
       </div>
+      <p class="head-meta">
+        <a href={ALPHACODE_BUILD_GUIDE_URL} class="changelog-link">{messagesFor(locale).home.sourceLink}</a>
+      </p>
       <div class="channel-toggle" role="tablist" aria-label={t.channelLabel} data-rise style="--d:90ms">
         <span class="channel-thumb" aria-hidden="true"></span>
         <button type="button" role="tab" data-channel="stable" aria-selected="true">{t.stable}</button>
@@ -60,7 +63,7 @@ const imageProps = {
       </div>
       <p class="head-meta" data-rise style="--d:180ms">
         <a id="changelog-link" class="changelog-link" href={RELEASES_URL} target="_blank" rel="noopener noreferrer">
-          <span id="version-label">&nbsp;</span><span aria-hidden="true"> &#8599;</span>
+          T3 Code · <span id="version-label">&nbsp;</span><span aria-hidden="true"> &#8599;</span>
         </a>
       </p>
     </header>

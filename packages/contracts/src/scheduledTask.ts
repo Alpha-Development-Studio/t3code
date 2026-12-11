@@ -231,6 +231,8 @@ export type ScheduledTaskWebhookEndpoint = typeof ScheduledTaskWebhookEndpoint.T
 export const ScheduledTaskThreadMode = Schema.Literals(["new_thread", "continue", "fresh_session"]);
 export type ScheduledTaskThreadMode = typeof ScheduledTaskThreadMode.Type;
 
+const BotTemplateId = TrimmedNonEmptyString.check(Schema.isPattern(/^[a-z][a-z0-9-]{0,63}$/));
+
 /** Servers before thread modes omit it; their bound tasks continue the conversation. */
 export function scheduledTaskThreadMode(
   task: Pick<ScheduledTask, "threadId" | "threadMode">,
@@ -240,6 +242,7 @@ export function scheduledTaskThreadMode(
 
 export const ScheduledTask = Schema.Struct({
   id: ScheduledTaskId,
+  botTemplate: Schema.optionalKey(BotTemplateId),
   title: TrimmedNonEmptyString,
   prompt: TrimmedNonEmptyString,
   enabled: Schema.Boolean,
@@ -278,6 +281,7 @@ export type ScheduledTaskListResult = typeof ScheduledTaskListResult.Type;
 
 export const ScheduledTaskUpsertInput = Schema.Struct({
   id: Schema.optional(ScheduledTaskId),
+  botTemplate: Schema.optionalKey(BotTemplateId),
   requireExisting: Schema.optional(Schema.Boolean).annotate({
     description: "Reject the save if the task no longer exists, for edits from a client form.",
   }),

@@ -88,6 +88,14 @@ describe("searchSettings", () => {
     });
   });
 
+  it("finds provider limits from quota searches", () => {
+    expect(searchSettings("quota").find((item) => item.id === "usage-limits")).toMatchObject({
+      title: "Usage limits",
+      to: "/settings/usage",
+    });
+    expect(SETTINGS_NAV_GROUPS.flatMap((group) => group.paths)).toContain("/settings/usage");
+  });
+
   it("matches normalized title substrings", () => {
     expect(searchSettings("  WORD   WRAP  ", ITEMS).map((item) => item.id)).toEqual(["word-wrap"]);
     expect(searchSettings("glass").map((item) => item.id)).toEqual(["setting-glass-opacity"]);

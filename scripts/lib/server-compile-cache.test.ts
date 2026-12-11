@@ -47,6 +47,13 @@ it.each([
   },
   { platform: "linux", hostArch: "x64", arch: 1, resources: "resources", executable: "fixture" },
   { platform: "linux", hostArch: "arm64", arch: 3, resources: "resources", executable: "fixture" },
+  {
+    platform: "win32",
+    hostArch: "x64",
+    arch: 1,
+    resources: "resources",
+    executable: "Fixture.exe",
+  },
 ])("prepares $platform/$hostArch cache", async ({ platform, hostArch, arch, ...layout }) => {
   const { spawnSync } = await import("node:child_process");
   const root = NodeFS.realpathSync(
@@ -55,12 +62,24 @@ it.each([
   try {
     const resources = NodePath.join(root, layout.resources);
     const archive = NodePath.join(resources, "app.asar");
-    const dist = NodePath.join(archive, "apps/server/dist");
+    const serverArchive = platform === "win32" ? "server.asar" : "app.asar";
+    const dist = NodePath.join(resources, serverArchive, "apps/server/dist");
     const helper = NodePath.join(archive, "apps/desktop/dist-electron/serverCompileCache.cjs");
     NodeFS.mkdirSync(dist, { recursive: true });
     NodeFS.mkdirSync(NodePath.dirname(helper), { recursive: true });
     NodeFS.writeFileSync(NodePath.join(dist, "binCli-fixture.mjs"), "export const answer = 42;");
-    NodeFS.writeFileSync(NodePath.join(dist, "server-fixture.mjs"), "export const answer = 43;");
+    const imports =
+      platform === "win32"
+        ? Array.from({ length: 24 }, (_, i) => {
+            const file = `dependency-${i}.mjs`;
+            NodeFS.writeFileSync(NodePath.join(dist, file), `export const answer = ${i};`);
+            return `import "./${file}";`;
+          }).join("\n")
+        : "";
+    NodeFS.writeFileSync(
+      NodePath.join(dist, "server-fixture.mjs"),
+      `${imports}\nexport const answer = 43;`,
+    );
     NodeFS.writeFileSync(
       helper,
       `module.exports = require(${JSON.stringify(NodeURL.fileURLToPath(new URL("./server-compile-cache.ts", import.meta.url)))});`,
@@ -94,17 +113,18 @@ it.each([
     const manifest = JSON.parse(
       NodeFS.readFileSync(NodePath.join(resources, "server-compile-cache/manifest.json"), "utf8"),
     );
+    if (platform === "win32") expect(manifest.entries.length).toBeLessThanOrEqual(10);
     expect(
-      manifest.entries.sort((a: { module: string }, b: { module: string }) =>
-        a.module.localeCompare(b.module),
-      ),
+      manifest.entries
+        .filter((entry: { module: string }) => !entry.module.includes("dependency-"))
+        .sort((a: { module: string }, b: { module: string }) => a.module.localeCompare(b.module)),
     ).toEqual([
       {
-        module: "app.asar/apps/server/dist/binCli-fixture.mjs",
+        module: `${serverArchive}/apps/server/dist/binCli-fixture.mjs`,
         file: expect.stringMatching(/^[a-f0-9]{8}$/),
       },
       {
-        module: "app.asar/apps/server/dist/server-fixture.mjs",
+        module: `${serverArchive}/apps/server/dist/server-fixture.mjs`,
         file: expect.stringMatching(/^[a-f0-9]{8}$/),
       },
     ]);

@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vite-plus/test";
-import { checkCortexSelfCheck, evaluateCortexVerification } from "./CortexVerification.ts";
+import {
+  checkCortexSelfCheck,
+  evaluateCortexVerification,
+  hasCortexCitation,
+} from "./CortexVerification.ts";
 
 const emptySpec = {
   commands: [],
@@ -25,17 +29,67 @@ describe("Cortex verification", () => {
     ).toMatchObject({ state: "unavailable", unavailable: [] });
   });
 
-  it("records a check it cannot perform without blocking a proven pass", () => {
+  it("does not verify a passing command when the secrets check is unavailable", () => {
     expect(
       evaluateCortexVerification(
         { ...emptySpec, commands: ["pnpm test"] },
-        { commands: ["passed"] },
+        { commands: ["passed"], changeTracking: "passed", secrets: "unavailable" },
         gitContext,
       ),
-    ).toMatchObject({ state: "passed", unavailable: ["change-tracking", "secrets"] });
+    ).toMatchObject({ state: "unavailable", unavailable: ["secrets"] });
   });
 
-  it("fails only on a failed check and needs one decisive pass", () => {
+  it("does not verify a passing command when the file policy check is unavailable", () => {
+    expect(
+      evaluateCortexVerification(
+        { ...emptySpec, commands: ["pnpm test"] },
+        {
+          commands: ["passed"],
+          changeTracking: "passed",
+          secrets: "passed",
+          filePolicy: "unavailable",
+        },
+        { gitChecksRequired: true, filePolicyConfigured: true },
+      ),
+    ).toMatchObject({ state: "unavailable", unavailable: ["file-policy"] });
+  });
+
+  it("does not verify when the required cross-review is unavailable", () => {
+    expect(
+      evaluateCortexVerification(
+        { ...emptySpec, commands: ["pnpm test"], crossReview: true },
+        {
+          commands: ["passed"],
+          changeTracking: "passed",
+          secrets: "passed",
+          crossReview: "unavailable",
+        },
+        gitContext,
+      ),
+    ).toMatchObject({ state: "unavailable", unavailable: ["cross-review"] });
+  });
+
+  it("does not verify when the required research citation check is unavailable", () => {
+    expect(
+      evaluateCortexVerification(
+        { ...emptySpec, commands: ["pnpm test"], researchCitations: true },
+        {
+          commands: ["passed"],
+          changeTracking: "passed",
+          secrets: "passed",
+          researchCitations: "unavailable",
+        },
+        gitContext,
+      ),
+    ).toMatchObject({ state: "unavailable", unavailable: ["research-citations"] });
+  });
+
+  it("recognizes only URL-shaped research citations", () => {
+    expect(hasCortexCitation("Source: https://example.com/paper")).toBe(true);
+    expect(hasCortexCitation("No source was included.")).toBe(false);
+  });
+
+  it("fails closed on unavailable required checks and needs one decisive pass", () => {
     const spec = {
       commands: ["test"],
       requireChanges: true,
@@ -55,18 +109,26 @@ describe("Cortex verification", () => {
     } as const;
     const context = { gitChecksRequired: true, filePolicyConfigured: true } as const;
     expect(evaluateCortexVerification(spec, evidence, context).state).toBe("passed");
+    for (const check of ["changes", "selfCheck", "changeTracking"] as const) {
+      expect(
+        evaluateCortexVerification(spec, { ...evidence, [check]: "unavailable" }, context).state,
+      ).toBe("unavailable");
+    }
+    expect(
+      evaluateCortexVerification({ ...spec, commands: ["first", "second"] }, evidence, context),
+    ).toMatchObject({ state: "unavailable", unavailable: ["command:2"] });
     expect(
       evaluateCortexVerification(spec, { ...evidence, secrets: "failed" }, context),
     ).toMatchObject({ state: "failed", failed: ["secrets"], unavailable: ["cross-review"] });
     expect(
       evaluateCortexVerification(spec, { ...evidence, crossReview: "unavailable" }, context),
-    ).toMatchObject({ state: "passed", unavailable: ["cross-review"] });
+    ).toMatchObject({ state: "unavailable", unavailable: ["cross-review"] });
     expect(
       evaluateCortexVerification(spec, { ...evidence, commands: ["failed"] }, context),
     ).toMatchObject({ state: "failed", failed: ["command:1"] });
     expect(
       evaluateCortexVerification(spec, { ...evidence, filePolicy: "unavailable" }, context),
-    ).toMatchObject({ state: "passed", unavailable: ["file-policy"] });
+    ).toMatchObject({ state: "unavailable", unavailable: ["file-policy"] });
   });
 
   it("matches the worker self-check against changed paths and declared test results", () => {

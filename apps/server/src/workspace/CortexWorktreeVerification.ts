@@ -4,26 +4,33 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ProcessRunner from "../processRunner.ts";
 import type { ProcessRunOutput } from "../processRunner.ts";
 import {
   checkCortexSelfCheck,
   evaluateCortexVerification,
+  hasCortexCitation,
   type CortexCheckStatus,
   type CortexVerificationEvidence,
 } from "./CortexVerification.ts";
+import { redactCortexSecrets } from "./CortexDecisionPolicy.ts";
 
 /** Bounds a pathological checkout instead of reading an unbounded status stream. */
 const MAX_CHANGED_PATHS = 2_000;
 // A plan declares its checks as command lines, so their budget has to be bounded here instead.
 const COMMAND_TIMEOUT = "10 minutes";
 const COMMAND_MAX_OUTPUT_BYTES = 1024 * 1024;
+const SECRET_SCAN_MAX_BYTES = 1024 * 1024;
+const REVIEW_DIFF_MAX_CHARS = 80_000;
 // Failure text is stored on the attempt, so it is bounded rather than the whole build log.
 const COMMAND_FAILURE_OUTPUT_CHARS = 4_000;
 
 const failureOutput = (result: ProcessRunOutput): string => {
-  const text = (result.stderr.trim() === "" ? result.stdout : result.stderr).trim();
+  const text = redactCortexSecrets(
+    (result.stderr.trim() === "" ? result.stdout : result.stderr).trim(),
+  );
   return text.length > COMMAND_FAILURE_OUTPUT_CHARS
     ? text.slice(-COMMAND_FAILURE_OUTPUT_CHARS)
     : text;
@@ -38,6 +45,7 @@ interface StatusEntry {
   /** The two-letter `git status --porcelain=v1` state, e.g. `" M"`. */
   readonly state: string;
   readonly path: string;
+  readonly original?: string;
 }
 
 const unsafeCollation = /[^\x20-\x7E]/;
@@ -64,12 +72,12 @@ function parseWorktreeStatus(status: string): ReadonlyArray<StatusEntry> | null 
     const entryPath = record.slice(3);
     if (!safePath(entryPath)) return null;
     if (state.includes("!") || state.includes("U") || state === "AA" || state === "DD") return null;
-    entries.push({ state, path: entryPath });
     if (/[RC]/.test(state)) {
       // A rename carries its original path as the next record; it must also be well formed.
       const original = records[++index];
       if (original === undefined || !safePath(original)) return null;
-    }
+      entries.push({ state, path: entryPath, original });
+    } else entries.push({ state, path: entryPath });
     if (entries.length > MAX_CHANGED_PATHS) return null;
   }
   return entries;
@@ -77,6 +85,26 @@ function parseWorktreeStatus(status: string): ReadonlyArray<StatusEntry> | null 
 
 function hasReliableChanges(entries: ReadonlyArray<StatusEntry>): boolean {
   return entries.length > 0;
+}
+
+const POLICY_PATH = ".cortex/file-policy.json";
+const policyPaths = Schema.Array(Schema.String.check(Schema.isMaxLength(512))).check(
+  Schema.isMaxLength(256),
+);
+const decodePolicy = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      allow: Schema.optionalKey(policyPaths),
+      deny: Schema.optionalKey(policyPaths),
+    }),
+  ),
+  { onExcessProperty: "error" },
+);
+
+function matchesPolicyPath(rule: string, candidate: string) {
+  return rule.endsWith("/")
+    ? candidate === rule.slice(0, -1) || candidate.startsWith(rule)
+    : candidate === rule;
 }
 
 export interface CortexWorktreeBaseline {
@@ -99,6 +127,13 @@ export interface CortexWorktreeSnapshot {
   readonly digest: string;
 }
 
+export const sameSnapshot = (left: CortexWorktreeSnapshot | null, right: CortexWorktreeSnapshot) =>
+  left !== null &&
+  left.head === right.head &&
+  left.digest === right.digest &&
+  left.changedPaths.length === right.changedPaths.length &&
+  left.changedPaths.every((p, i) => p === right.changedPaths[i]);
+
 export class CortexWorktreeVerification extends Context.Service<
   CortexWorktreeVerification,
   {
@@ -119,6 +154,9 @@ export class CortexWorktreeVerification extends Context.Service<
       readonly snapshot: CortexWorktreeSnapshot | null;
       readonly verdict: ReturnType<typeof evaluateCortexVerification>;
       readonly commandFailures: ReadonlyArray<CortexExecutionCommandFailure>;
+      readonly reviewDiff?: string | null;
+      readonly reviewDiffFingerprint?: string | null;
+      readonly reviewDiffFailure?: "precheck-failed" | "diff-unavailable" | "diff-too-large" | null;
     }>;
   }
 >()("t3/workspace/CortexWorktreeVerification") {}
@@ -177,6 +215,49 @@ const make = Effect.gen(function* () {
     },
     Effect.orElseSucceed(() => false),
   );
+
+  const checkFilePolicy = Effect.fn("CortexWorktreeVerification.checkFilePolicy")(function* (
+    baseline: CortexWorktreeBaseline,
+    entries: ReadonlyArray<StatusEntry>,
+  ): Effect.fn.Return<CortexCheckStatus | undefined> {
+    const paths = entries.flatMap((entry) =>
+      entry.original === undefined ? [entry.path] : [entry.original, entry.path],
+    );
+    if (paths.some((p) => p.toLowerCase() === POLICY_PATH || p.toLowerCase() === ".cortex"))
+      return "failed";
+    // Read the base commit, not a worker-controlled file (or symlink) in the checkout.
+    const record = yield* git(baseline.projectRoot, [
+      "ls-tree",
+      "-z",
+      baseline.head,
+      "--",
+      POLICY_PATH,
+    ]);
+    if (record === "") return undefined;
+    const blob = record?.match(
+      /^100(?:644|755) blob ([a-f0-9]{40}|[a-f0-9]{64})\t\.cortex\/file-policy\.json\0$/,
+    )?.[1];
+    if (!blob) return "unavailable";
+    const contents = yield* git(baseline.projectRoot, ["cat-file", "blob", blob]);
+    if (contents === null || contents.length > 64 * 1024) return "unavailable";
+    const policy = yield* decodePolicy(contents).pipe(Effect.orElseSucceed(() => null));
+    if (policy === null) return "unavailable";
+    const allow = policy.allow ?? [];
+    const deny = (policy.deny ?? []).map((p) => p.toLowerCase());
+    if (
+      [...allow, ...deny].some(
+        (rule) => !safePath(rule.replace(/\/$/, "")) || /[:*?[\]]/.test(rule),
+      )
+    )
+      return "unavailable";
+    return paths.some(
+      (p) =>
+        deny.some((rule) => matchesPolicyPath(rule, p.toLowerCase())) ||
+        (allow.length > 0 && !allow.some((rule) => matchesPolicyPath(rule, p))),
+    )
+      ? "failed"
+      : "passed";
+  });
 
   /**
    * Re-reads the worktree's Git identity and status. Null means the checkout is not a distinct,
@@ -266,7 +347,7 @@ const make = Effect.gen(function* () {
     const parts = observation.entries
       .map((entry) => {
         const content = byPath.get(entry.path) ?? "deleted";
-        return `${entry.state} ${entry.path} ${content}`;
+        return `${entry.state} ${entry.path} ${content}${entry.original === undefined ? "" : `\0${entry.original}`}`;
       })
       .toSorted();
     return {
@@ -274,6 +355,125 @@ const make = Effect.gen(function* () {
       changedPaths: observation.entries.map((entry) => entry.path).toSorted(),
       digest: parts.join("\n"),
     };
+  });
+
+  const scanSecrets = Effect.fn("CortexWorktreeVerification.scanSecrets")(function* (
+    worktree: string,
+    entries: ReadonlyArray<StatusEntry>,
+  ): Effect.fn.Return<CortexCheckStatus> {
+    let foundSecret = false;
+    let incomplete = false;
+    const inspectContents = (contents: string) => {
+      if (redactCortexSecrets(contents) !== contents) foundSecret = true;
+    };
+
+    for (const entry of entries) {
+      const indexState = entry.state.charAt(0);
+      if ("AMRCTU".includes(indexState)) {
+        const indexed = yield* git(worktree, ["show", `:0:${entry.path}`]);
+        if (
+          indexed === null ||
+          new TextEncoder().encode(indexed).byteLength > SECRET_SCAN_MAX_BYTES
+        ) {
+          incomplete = true;
+        } else {
+          inspectContents(indexed);
+        }
+      }
+
+      const worktreeState = entry.state.charAt(1);
+      const hasWorktreeVersion =
+        worktreeState !== "D" && !(indexState === "D" && worktreeState === " ");
+      if (!hasWorktreeVersion) continue;
+
+      const target = path.resolve(worktree, entry.path);
+      const realTarget = yield* fs.realPath(target).pipe(Effect.orElseSucceed(() => null));
+      if (realTarget === null) {
+        incomplete = true;
+        continue;
+      }
+      const relativeTarget = path.relative(worktree, realTarget);
+      if (
+        path.isAbsolute(relativeTarget) ||
+        relativeTarget === ".." ||
+        relativeTarget.startsWith(`..${path.sep}`)
+      ) {
+        incomplete = true;
+        continue;
+      }
+      const metadata = yield* fs.stat(realTarget).pipe(Effect.orElseSucceed(() => null));
+      if (metadata === null || metadata.type !== "File" || metadata.size > SECRET_SCAN_MAX_BYTES) {
+        incomplete = true;
+        continue;
+      }
+      const contents = yield* fs.readFileString(realTarget).pipe(Effect.orElseSucceed(() => null));
+      if (contents === null || contents.includes("\uFFFD")) {
+        incomplete = true;
+        continue;
+      }
+      inspectContents(contents);
+    }
+
+    return foundSecret ? "failed" : incomplete ? "unavailable" : "passed";
+  });
+
+  const buildReviewDiff = Effect.fn("CortexWorktreeVerification.buildReviewDiff")(function* (
+    baseline: CortexWorktreeBaseline,
+    observation: { readonly worktree: string; readonly entries: ReadonlyArray<StatusEntry> },
+  ) {
+    const tracked = yield* git(observation.worktree, [
+      "diff",
+      "--no-ext-diff",
+      "--no-color",
+      "--unified=3",
+      baseline.head,
+      "--",
+    ]);
+    if (tracked === null) return { failure: "diff-unavailable" as const };
+    if (tracked.length > REVIEW_DIFF_MAX_CHARS) return { failure: "diff-too-large" as const };
+    const sections = tracked.trim() === "" ? [] : [tracked.trimEnd()];
+    let length = tracked.length;
+
+    for (const entry of observation.entries) {
+      if (entry.state !== "??") continue;
+      const target = path.resolve(observation.worktree, entry.path);
+      const realTarget = yield* fs.realPath(target).pipe(Effect.orElseSucceed(() => null));
+      if (realTarget === null) return { failure: "diff-unavailable" as const };
+      const relativeTarget = path.relative(observation.worktree, realTarget);
+      if (
+        path.isAbsolute(relativeTarget) ||
+        relativeTarget === ".." ||
+        relativeTarget.startsWith(`..${path.sep}`)
+      ) {
+        return { failure: "diff-unavailable" as const };
+      }
+      const metadata = yield* fs.stat(realTarget).pipe(Effect.orElseSucceed(() => null));
+      if (metadata === null || metadata.type !== "File") {
+        return { failure: "diff-unavailable" as const };
+      }
+      if (metadata.size > REVIEW_DIFF_MAX_CHARS) return { failure: "diff-too-large" as const };
+      const contents = yield* fs.readFileString(realTarget).pipe(Effect.orElseSucceed(() => null));
+      if (contents === null || contents.includes("\uFFFD") || contents.includes("\0")) {
+        return { failure: "diff-unavailable" as const };
+      }
+      const section = [
+        `diff --git a/${entry.path} b/${entry.path}`,
+        "new file mode 100644",
+        "--- /dev/null",
+        `+++ b/${entry.path}`,
+        ...contents.split(/\r?\n/).map((line) => `+${line}`),
+      ].join("\n");
+      length += section.length + 1;
+      if (length > REVIEW_DIFF_MAX_CHARS) return { failure: "diff-too-large" as const };
+      sections.push(section);
+    }
+
+    const diff = sections.join("\n");
+    const fingerprint = yield* git(observation.worktree, ["hash-object", "--stdin"], diff);
+    if (fingerprint === null || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(fingerprint.trim())) {
+      return { failure: "diff-unavailable" as const };
+    }
+    return { diff, fingerprint: fingerprint.trim() };
   });
 
   const capture: CortexWorktreeVerification["Service"]["capture"] = Effect.fn(
@@ -292,6 +492,7 @@ const make = Effect.gen(function* () {
         worktreeCommon,
         projectGitDir,
         worktreeGitDir,
+        projectHead,
         head,
         status,
       ] = yield* Effect.all(
@@ -302,6 +503,7 @@ const make = Effect.gen(function* () {
           git(worktree, ["rev-parse", "--git-common-dir"]),
           git(project, ["rev-parse", "--git-dir"]),
           git(worktree, ["rev-parse", "--git-dir"]),
+          git(project, ["rev-parse", "--verify", "HEAD"]),
           git(worktree, ["rev-parse", "--verify", "HEAD"]),
           git(worktree, [
             "status",
@@ -321,6 +523,7 @@ const make = Effect.gen(function* () {
           worktreeCommon,
           projectGitDir,
           worktreeGitDir,
+          projectHead,
           head,
           status,
         ].some((value) => value === null)
@@ -345,6 +548,7 @@ const make = Effect.gen(function* () {
       if (
         project !== projectTopReal ||
         worktree !== worktreeTopReal ||
+        projectHead!.trim() !== commit ||
         projectCommonReal !== worktreeCommonReal ||
         worktreeGitReal === worktreeCommonReal ||
         worktreeGitReal === projectGitReal ||
@@ -390,7 +594,7 @@ const make = Effect.gen(function* () {
     return {
       status: "failed",
       failure: {
-        command,
+        command: redactCortexSecrets(command),
         exitCode: result.code === null ? null : Number(result.code),
         timedOut: result.timedOut,
         output: failureOutput(result),
@@ -401,13 +605,13 @@ const make = Effect.gen(function* () {
   const inspect: CortexWorktreeVerification["Service"]["inspect"] = Effect.fn(
     "CortexWorktreeVerification.inspect",
   )(function* ({ baseline, task, selfCheckOutput }) {
-    // Every check this service cannot perform itself stays unavailable, and Git bookkeeping alone
-    // is only supporting evidence, never a completed verification.
+    // Every check this service cannot perform itself stays unavailable. Safety and review checks
+    // are fail-closed, and Git bookkeeping alone is only supporting evidence, never a completed
+    // verification.
     const blank: CortexVerificationEvidence = {
       commands: task.verification.map(() => "unavailable"),
       changeTracking: "unavailable",
       secrets: "unavailable",
-      filePolicy: "unavailable",
       ...(task.requireChanges ? { changes: "unavailable" as const } : {}),
       ...(task.selfCheck ? { selfCheck: "unavailable" as const } : {}),
       ...(task.crossReview ? { crossReview: "unavailable" as const } : {}),
@@ -420,18 +624,36 @@ const make = Effect.gen(function* () {
       crossReview: task.crossReview,
       researchCitations: task.taskType === "research",
     };
-    const context = { gitChecksRequired: true, filePolicyConfigured: true } as const;
     const observation = yield* readStatus(baseline).pipe(Effect.orElseSucceed(() => null));
+    const filePolicy =
+      observation === null ? "unavailable" : yield* checkFilePolicy(baseline, observation.entries);
+    const context = { gitChecksRequired: true, filePolicyConfigured: filePolicy !== undefined };
     // Taken before the checks run: the self-check describes the turn's edits, and a check that
     // writes build output must not be mistaken for one of them.
     const snapshot =
       observation === null ? null : yield* observe(baseline).pipe(Effect.orElseSucceed(() => null));
-    if (observation === null || snapshot === null) {
+    if (
+      observation === null ||
+      snapshot === null ||
+      filePolicy === "failed" ||
+      filePolicy === "unavailable"
+    ) {
+      const evidence = filePolicy === undefined ? blank : { ...blank, filePolicy };
       return {
-        evidence: blank,
+        evidence,
         snapshot,
-        verdict: evaluateCortexVerification(spec, blank, context),
+        verdict: evaluateCortexVerification(spec, evidence, context),
         commandFailures: [],
+        ...(task.crossReview
+          ? {
+              reviewDiff: null,
+              reviewDiffFingerprint: null,
+              reviewDiffFailure:
+                filePolicy === "failed"
+                  ? ("precheck-failed" as const)
+                  : ("diff-unavailable" as const),
+            }
+          : {}),
       };
     }
     const commands: CortexCheckStatus[] = [];
@@ -444,11 +666,14 @@ const make = Effect.gen(function* () {
       }
     }
     const changedPaths = observation.entries.map((entry) => entry.path);
+    const secrets = yield* scanSecrets(observation.worktree, observation.entries).pipe(
+      Effect.orElseSucceed(() => "unavailable" as const),
+    );
     const evidence: CortexVerificationEvidence = {
       commands,
       changeTracking: "passed",
-      secrets: "unavailable",
-      filePolicy: "unavailable",
+      secrets,
+      ...(filePolicy === undefined ? {} : { filePolicy }),
       ...(task.requireChanges
         ? { changes: hasReliableChanges(observation.entries) ? "passed" : "failed" }
         : {}),
@@ -461,13 +686,47 @@ const make = Effect.gen(function* () {
           }
         : {}),
       ...(task.crossReview ? { crossReview: "unavailable" as const } : {}),
-      ...(task.taskType === "research" ? { researchCitations: "unavailable" as const } : {}),
+      ...(task.taskType === "research"
+        ? {
+            researchCitations:
+              selfCheckOutput === undefined
+                ? ("unavailable" as const)
+                : hasCortexCitation(selfCheckOutput)
+                  ? ("passed" as const)
+                  : ("failed" as const),
+          }
+        : {}),
     };
+    let reviewDiff:
+      | {
+          readonly diff: string;
+          readonly fingerprint: string;
+        }
+      | undefined;
+    let reviewDiffFailure: "precheck-failed" | "diff-unavailable" | "diff-too-large" | undefined;
+    if (task.crossReview) {
+      if (secrets !== "passed" || !sameSnapshot(yield* observe(baseline), snapshot)) {
+        reviewDiffFailure = "precheck-failed";
+      } else {
+        const prepared = yield* buildReviewDiff(baseline, observation).pipe(
+          Effect.orElseSucceed(() => ({ failure: "diff-unavailable" as const })),
+        );
+        if ("failure" in prepared) reviewDiffFailure = prepared.failure;
+        else reviewDiff = prepared;
+      }
+    }
     return {
       evidence,
       snapshot,
       verdict: evaluateCortexVerification(spec, evidence, context),
       commandFailures,
+      ...(task.crossReview
+        ? {
+            reviewDiff: reviewDiff?.diff ?? null,
+            reviewDiffFingerprint: reviewDiff?.fingerprint ?? null,
+            reviewDiffFailure: reviewDiffFailure ?? null,
+          }
+        : {}),
     };
   });
 

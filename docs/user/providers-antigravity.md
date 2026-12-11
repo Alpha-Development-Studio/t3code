@@ -1,6 +1,6 @@
 # Antigravity
 
-T3 Code runs Google's official Antigravity ACP agent on your selected environment.
+AlphaCode runs Google's official Antigravity ACP agent on your selected environment.
 T3 manages its own CLI installation and sign-in, separate from your terminal or IDE. Google controls
 which models and account access are available through this agent.
 
@@ -8,7 +8,7 @@ which models and account access are available through this agent.
 
 On web or desktop, open **Settings > Providers**, choose the environment that runs
 your project, and enable Antigravity. Install its runtime there, then choose
-**Sign in** and complete the browser sign-in. Wait for T3 Code to confirm
+**Sign in** and complete the browser sign-in. Wait for AlphaCode to confirm
 account access and load models before starting a thread. Once the runtime is installed,
 you can also sign in from **Settings > Providers** in the mobile app.
 
@@ -25,12 +25,12 @@ fail to load because the sign-in listener is on the environment.
 Copy the full return address, including everything after `?`, into the return URL
 field in the client where you started sign-in, then choose
 **Continue**. Keep the original address; do not replace it with the server's
-hostname. Only that T3 Code sign-in session can finish the attempt. If it expires,
+hostname. Only that AlphaCode sign-in session can finish the attempt. If it expires,
 retry sign-in and use the new link.
 
 The return URL contains a temporary sign-in code. Paste it only into the setup
 field. A successful callback page alone does not confirm account access; wait for
-T3 Code's confirmation.
+AlphaCode's confirmation.
 
 ### Other sign-in methods
 
@@ -65,7 +65,7 @@ Leave the field blank to use the managed runtime, or a compatible executable on
 ## Update the managed runtime
 
 In web or desktop provider settings, choose **Update Antigravity** when an update
-is available. T3 checks Google's CLI release channel while provider update checks
+is available. AlphaCode checks Google's CLI release channel while provider update checks
 are enabled. Installing or reinstalling also checks that channel. Updates keep
 your profile and existing runtime available if the new release fails validation.
 
@@ -92,7 +92,7 @@ Questions with fixed choices still need one of the offered answers, even in
 
 On web and desktop, [Edit from here](./composer.md#edit-an-earlier-prompt) works with
 Antigravity. Antigravity cannot rewind its own conversation, so the next turn
-starts a fresh Antigravity session and T3 Code sends it the kept conversation,
+starts a fresh Antigravity session and AlphaCode sends it the kept conversation,
 without the turns you removed.
 
 Manual context compaction is unavailable through Antigravity's ACP runtime, even
@@ -100,7 +100,7 @@ though its CLI has `/compact`. Send `/clear` when you need a fresh context.
 
 ### Skills and attachments
 
-Put project skills in `.agents/skills`. T3 Code also reads `.gemini/skills` and the
+Put project skills in `.agents/skills`. AlphaCode also reads `.gemini/skills` and the
 legacy `.agent/skills` directory. Among these project locations, the first copy
 wins in this order: `.gemini/skills`, `.agents/skills`, `.agent/skills`. See
 [commands and skills](./composer.md#commands-and-skills) for invoking them.
@@ -153,13 +153,13 @@ then refresh provider status.
 
 Use Stop to interrupt a running goal, then ask Antigravity to stop pursuing it
 before starting more work. Ordinary follow-ups wait until the running turn ends.
-T3 does not support Antigravity goal status, pause, resume, or clear commands.
+AlphaCode does not support Antigravity goal status, pause, resume, or clear commands.
 
 ## Check access and troubleshoot
 
 Open **Usage > Limits** to see the remaining Gemini and shared Claude/GPT allowances
 for Google sign-ins. Each group has separate five-hour and weekly limits and reset
-times. Limits refresh with provider status and include usage outside T3 Code.
+times. Limits refresh with provider status and include usage outside AlphaCode.
 
 A server restart keeps your Google sign-in. The provider shows the saved account
 until a session, a refresh, or a sign-out reports something new.

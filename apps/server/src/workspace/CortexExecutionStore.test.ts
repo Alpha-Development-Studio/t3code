@@ -1,5 +1,6 @@
 import { assert, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { ProviderInstanceId, ThreadId, type CortexExecutionTaskSnapshot } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -70,13 +71,14 @@ const started = (
   store: CortexExecutionStore.CortexExecutionStore["Service"],
   input: { readonly attemptId: string; readonly threadId: string; readonly worktree: string },
   project: string,
+  spec: CortexExecutionTaskSnapshot = task,
 ) =>
   Effect.gen(function* () {
     // One active attempt per task key: each fixture attempt owns its own key.
     yield* store.create({
       attemptId: input.attemptId,
       projectId: "project",
-      task: { ...task, key: input.attemptId },
+      task: { ...spec, key: input.attemptId },
       at,
     });
     yield* store.decide({ attemptId: input.attemptId, actor: "owner", approved: true, at });
@@ -199,6 +201,25 @@ it.live("blocks completion when files change during verification", () =>
         assert.notEqual(stored.verdict.state, "passed");
         assert.equal(stored.evidence.commands[0], "failed");
         assert.equal(yield* fs.readFileString(path.join(project, "tracked.txt")), "original\n");
+        const during = branches[1]!;
+        yield* started(
+          store,
+          { attemptId: "during", threadId: "during", worktree: during },
+          project,
+          {
+            ...task,
+            verification: ["git mv tracked.txt moved.txt"],
+            requireChanges: false,
+          },
+        );
+        yield* store.beginVerification({ attemptId: "during", at });
+        yield* store.finishVerification({ attemptId: "during", at });
+        const changed = yield* store.get("during");
+        assert.equal(changed?.status, "blocked");
+        assert.include(
+          JSON.parse(changed!.verification_json!).verdict.unavailable,
+          "worktree-changed-during-verification",
+        );
       }).pipe(Effect.provide(storeLayer(dbPath)));
     }).pipe(Effect.provide(ProcessRunner.layer.pipe(Layer.provideMerge(NodeServices.layer)))),
   ),
@@ -221,7 +242,7 @@ it.live("ignores caller-supplied evidence and derives the verdict from the serve
           evidence: {
             commands: ["passed"],
             changeTracking: "passed",
-            secrets: "passed",
+            secrets: "unavailable",
             filePolicy: "passed",
             changes: "passed",
           },
@@ -233,12 +254,65 @@ it.live("ignores caller-supplied evidence and derives the verdict from the serve
         const stored = JSON.parse(row!.verification_json!);
         assert.equal(stored.verdict.state, "failed");
         assert.equal(stored.evidence.commands[0], "failed");
-        assert.equal(stored.evidence.secrets, "unavailable");
+        assert.equal(stored.evidence.secrets, "passed");
         assert.include(stored.verdict.failed, "command:1");
         assert.equal(stored.verdict.commandFailures[0].check, "command:1");
         assert.equal(stored.verdict.commandFailures[0].command, task.verification[0]);
         assert.notEqual(stored.verdict.commandFailures[0].exitCode, 0);
         assert.isTrue(stored.verdict.commandFailures[0].output.length > 0);
+      }).pipe(Effect.provide(storeLayer(dbPath)));
+    }).pipe(Effect.provide(ProcessRunner.layer.pipe(Layer.provideMerge(NodeServices.layer)))),
+  ),
+);
+
+it.live("persists a blocking independent review even when the worker's checks pass", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { fs, path, project, branches, dbPath } = yield* setup;
+      const worktree = branches[0]!;
+      const reviewer = {
+        providerInstanceId: ProviderInstanceId.make("independent"),
+        providerName: "Independent reviewer",
+        model: "review-model",
+        threadId: ThreadId.make("thread:child-review"),
+      };
+      yield* Effect.gen(function* () {
+        yield* migration;
+        const store = yield* CortexExecutionStore.CortexExecutionStore;
+        yield* started(store, { attemptId: "review", threadId: "worker", worktree }, project, {
+          ...task,
+          verification: ["git diff --check"],
+          crossReview: true,
+        });
+        yield* fs.writeFileString(path.join(worktree, "tracked.txt"), "worker edit\n");
+        yield* store.beginVerification({ attemptId: "review", at });
+        yield* store.finishVerification({
+          attemptId: "review",
+          at,
+          crossReview: ({ diffFingerprint }) =>
+            Effect.succeed({
+              status: "failed",
+              reviewer,
+              summary: "The worker missed empty input.",
+              findings: [
+                { severity: "major", path: "tracked.txt", line: 1, finding: "Empty input fails." },
+              ],
+              diffFingerprint,
+              reviewedAt: at,
+            }),
+        });
+      }).pipe(Effect.provide(storeLayer(dbPath)));
+      yield* Effect.gen(function* () {
+        const store = yield* CortexExecutionStore.CortexExecutionStore;
+        const row = yield* store.get("review");
+        assert.equal(row?.status, "blocked");
+        const stored = JSON.parse(row!.verification_json!);
+        assert.deepEqual(stored.evidence.commands, ["passed"]);
+        assert.deepEqual(stored.verdict.failed, ["cross-review"]);
+        assert.equal(stored.verdict.state, "failed");
+        assert.deepEqual(stored.crossReview.reviewer, reviewer);
+        assert.equal(stored.crossReview.findings[0].line, 1);
+        assert.match(stored.crossReview.diffFingerprint, /^(?:[\da-f]{40}|[\da-f]{64})$/);
       }).pipe(Effect.provide(storeLayer(dbPath)));
     }).pipe(Effect.provide(ProcessRunner.layer.pipe(Layer.provideMerge(NodeServices.layer)))),
   ),

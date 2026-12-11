@@ -1,6 +1,7 @@
 import { assert, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  type CortexDecision,
   type CortexPlanPreview,
   type OrchestrationV2ThreadShell,
   type Project,
@@ -10,15 +11,23 @@ import {
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Stream from "effect/Stream";
 import * as Sqlite from "../persistence/Sqlite.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as CortexAttemptSupervisor from "./CortexAttemptSupervisor.ts";
+import * as CortexDecisions from "./CortexDecisions.ts";
+import * as CortexDecisionsTestkit from "./CortexDecisions.testkit.ts";
+import * as CortexDecisionStore from "./CortexDecisionStore.ts";
+import { cortexAttemptSummary } from "./CortexAttemptSummary.ts";
 import * as CortexExecutionStore from "./CortexExecutionStore.ts";
 import * as CortexExecutions from "./CortexExecutions.ts";
+import * as CortexSuccessTransition from "./CortexSuccessTransition.ts";
 import * as CortexWorktreeVerification from "./CortexWorktreeVerification.ts";
 import * as WorkspaceFileSystem from "./WorkspaceFileSystem.ts";
 
@@ -91,6 +100,23 @@ const workspaceFileSystemLayerFor = (cortexPlan: CortexPlanPreview) =>
 
 const workspaceFileSystemLayer = workspaceFileSystemLayerFor(plan);
 
+// The decision integration needs tasks with verification commands: those become the card's exact
+// command, and a task without any commands deliberately gets no card.
+const verifiedTask = {
+  ...task,
+  verification: ["pnpm test", "pnpm build"],
+};
+const verifiedPlan: CortexPlanPreview = {
+  tasks: [
+    { ...verifiedTask, key: "V1" },
+    { ...verifiedTask, key: "V2" },
+  ],
+  completed: ["P0"],
+  warnings: [],
+  validationError: null,
+  dependencyEligibleTaskKeys: ["V1", "V2"],
+};
+
 const threadManagementLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
   getThreadShell: (requestedThreadId) =>
     Effect.succeed(
@@ -123,19 +149,145 @@ const supervisorLayer = Layer.mock(CortexAttemptSupervisor.CortexAttemptSupervis
   cancel: () => Effect.void,
 });
 const storeLayer = CortexExecutionStore.layer.pipe(Layer.provide(worktreeVerificationLayer));
+const transitionLayer = Layer.mock(CortexSuccessTransition.CortexSuccessTransition)({
+  review: () => Effect.die("review is covered by CortexSuccessTransition tests"),
+  land: () => Effect.die("landing is covered by CortexSuccessTransition tests"),
+  undo: () => Effect.die("undo is covered by CortexSuccessTransition tests"),
+});
+const successfulTransitionLayer = Layer.mock(CortexSuccessTransition.CortexSuccessTransition)({
+  review: () => Effect.die("review is covered by CortexSuccessTransition tests"),
+  land: (input) =>
+    Effect.succeed({
+      state: "landed" as const,
+      landedAt: input.at,
+      checkpointPath: ".cortex/checkpoints/test.json",
+      projectHead: "a".repeat(40),
+      worktreeCommit: null,
+    }),
+  undo: () => Effect.die("undo is covered by CortexSuccessTransition tests"),
+});
 const makeLayer = (
   executionsSupervisorLayer: Layer.Layer<CortexAttemptSupervisor.CortexAttemptSupervisor>,
   workspaceLayer: Layer.Layer<WorkspaceFileSystem.WorkspaceFileSystem> = workspaceFileSystemLayer,
   threadsLayer: Layer.Layer<ThreadManagementService.ThreadManagementService> = threadManagementLayer,
+  decisionsLayer: Layer.Layer<CortexDecisions.CortexDecisions> = CortexDecisionsTestkit.layer,
+  transition: Layer.Layer<CortexSuccessTransition.CortexSuccessTransition> = transitionLayer,
 ) =>
   CortexExecutions.layer.pipe(
     Layer.provideMerge(executionsSupervisorLayer),
     Layer.provideMerge(storeLayer),
+    Layer.provideMerge(transition),
+    Layer.provideMerge(decisionsLayer),
     Layer.provideMerge(Sqlite.layerMemory),
     Layer.provide(Layer.mergeAll(projectServiceLayer, workspaceLayer, threadsLayer)),
     Layer.provide(NodeServices.layer),
   );
 const layer = makeLayer(supervisorLayer);
+
+// Exercises CortexExecutions against the real CortexDecisions service and SQLite, rather than the
+// testkit that only stands in for attempt integration.
+const decisionsLayer = CortexDecisions.layer.pipe(
+  Layer.provideMerge(CortexDecisionStore.layer),
+  Layer.provideMerge(storeLayer),
+  Layer.provide(transitionLayer),
+  Layer.provideMerge(ProcessRunner.layer),
+  Layer.provideMerge(Sqlite.layerMemory),
+  Layer.provide(Layer.mergeAll(projectServiceLayer, NodeServices.layer)),
+);
+const integratedLayer = CortexExecutions.layer.pipe(
+  Layer.provideMerge(supervisorLayer),
+  Layer.provideMerge(transitionLayer),
+  Layer.provideMerge(decisionsLayer),
+  Layer.provide(
+    Layer.mergeAll(
+      projectServiceLayer,
+      workspaceFileSystemLayerFor(verifiedPlan),
+      threadManagementLayer,
+    ),
+  ),
+);
+
+it.live("does not let a manual landing bypass a pending landing review", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const decisionsLayer = CortexDecisionsTestkit.layerWith({
+        findLatestLandingForAttempt: () =>
+          Effect.succeed({ decisionId: "landing-review", status: "pending" } as CortexDecision),
+      });
+      const layer = makeLayer(
+        supervisorLayer,
+        workspaceFileSystemLayer,
+        threadManagementLayer,
+        decisionsLayer,
+      );
+      yield* Effect.gen(function* () {
+        const store = yield* CortexExecutionStore.CortexExecutionStore;
+        const executions = yield* CortexExecutions.CortexExecutions;
+        yield* store.create({
+          attemptId: "landing-gate",
+          projectId: projectA,
+          task,
+          at: "2026-01-01T00:00:00.000Z",
+        });
+        const error = yield* executions
+          .land({
+            projectId: projectA,
+            attemptId: "landing-gate",
+            at: "2026-01-01T00:00:00.000Z",
+          })
+          .pipe(Effect.flip);
+        assert.match(error.message, /waiting for a decision/);
+      }).pipe(Effect.provide(layer));
+    }),
+  ),
+);
+
+it.live("requires an approved landing card only for high-impact attempts", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const decisionsLayer = CortexDecisionsTestkit.layerWith({
+        findLatestLandingForAttempt: () => Effect.succeed(null),
+      });
+      const layer = makeLayer(
+        supervisorLayer,
+        workspaceFileSystemLayer,
+        threadManagementLayer,
+        decisionsLayer,
+        successfulTransitionLayer,
+      );
+      yield* Effect.gen(function* () {
+        const store = yield* CortexExecutionStore.CortexExecutionStore;
+        const executions = yield* CortexExecutions.CortexExecutions;
+        const timestamp = "2026-01-01T00:00:00.000Z";
+        const highImpactTask = { ...task, key: "HIGH", impact: 5 };
+        const lowImpactTask = { ...task, key: "LOW" };
+        yield* store.create({
+          attemptId: "high-impact-landing",
+          projectId: projectA,
+          task: highImpactTask,
+          at: timestamp,
+        });
+        const blocked = yield* executions
+          .land({ projectId: projectA, attemptId: "high-impact-landing", at: timestamp })
+          .pipe(Effect.flip);
+        assert.match(blocked.message, /new landing review/);
+
+        yield* store.create({
+          attemptId: "low-impact-landing",
+          projectId: projectA,
+          task: lowImpactTask,
+          at: timestamp,
+        });
+        const landed = yield* executions.land({
+          projectId: projectA,
+          attemptId: "low-impact-landing",
+          at: timestamp,
+        });
+        assert.equal(landed.attemptId, "low-impact-landing");
+      }).pipe(Effect.provide(layer));
+    }),
+  ),
+);
 
 it.live("lists and approves attempts within one project only", () =>
   Effect.scoped(
@@ -214,6 +366,147 @@ it.live("lists and approves attempts within one project only", () =>
   ),
 );
 
+it.live("creates a pending attempt decision card for a new attempt", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const decisions = yield* CortexDecisions.CortexDecisions;
+      const executions = yield* CortexExecutions.CortexExecutions;
+
+      const created = yield* executions.create({
+        projectId: projectA,
+        taskKey: "V1",
+        attemptId: "card-1",
+        at: "2026-01-01T00:00:00.000Z",
+      });
+      assert.equal(created.status, "awaiting_approval");
+
+      const listed = yield* decisions.list(projectA);
+      assert.equal(listed.attention, 1);
+      assert.equal(listed.decisions.length, 1);
+      const card = listed.decisions[0]!;
+      assert.equal(card.kind, "attempt_run");
+      assert.equal(card.attemptId, "card-1");
+      assert.equal(card.status, "pending");
+      assert.equal(card.risk, "low");
+      assert.equal(card.title, "Run V1: Example?");
+      assert.equal(card.command, "pnpm test\npnpm build");
+      assert.equal(
+        (yield* decisions.findPendingForAttempt(projectA, "card-1"))?.decisionId,
+        card.decisionId,
+      );
+    }).pipe(Effect.provide(integratedLayer)),
+  ),
+);
+
+it.live(
+  "refuses to create an attempt until the server confirms its dependencies are complete",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const incompletePlan: CortexPlanPreview = {
+          ...plan,
+          completed: [],
+          dependencyEligibleTaskKeys: [],
+        };
+        const layer = makeLayer(supervisorLayer, workspaceFileSystemLayerFor(incompletePlan));
+        yield* Effect.gen(function* () {
+          const store = yield* CortexExecutionStore.CortexExecutionStore;
+          const executions = yield* CortexExecutions.CortexExecutions;
+          const error = yield* executions
+            .create({
+              projectId: projectA,
+              taskKey: "P1",
+              attemptId: "dependency-blocked",
+              at: "2026-01-01T00:00:00.000Z",
+            })
+            .pipe(Effect.flip);
+
+          assert.match(error.message, /not dependency-eligible/);
+          assert.isNull(yield* store.get("dependency-blocked"));
+        }).pipe(Effect.provide(layer));
+      }),
+    ),
+);
+
+it.live("resolves pending attempt cards through the decision service when approving", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const decisions = yield* CortexDecisions.CortexDecisions;
+      const executions = yield* CortexExecutions.CortexExecutions;
+      const store = yield* CortexExecutionStore.CortexExecutionStore;
+
+      yield* executions.create({
+        projectId: projectA,
+        taskKey: "V1",
+        attemptId: "resolve-approve",
+        at: "2026-01-01T00:00:00.000Z",
+      });
+      yield* executions.create({
+        projectId: projectA,
+        taskKey: "V2",
+        attemptId: "resolve-deny",
+        at: "2026-01-01T00:01:00.000Z",
+      });
+
+      const pending = yield* decisions.list(projectA);
+      assert.equal(pending.attention, 2);
+      const approveCard = pending.decisions.find(
+        (decision) => decision.attemptId === "resolve-approve",
+      )!;
+      const denyCard = pending.decisions.find((decision) => decision.attemptId === "resolve-deny")!;
+      assert.equal(approveCard.status, "pending");
+      assert.equal(denyCard.status, "pending");
+
+      const approved = yield* executions.approve({
+        projectId: projectA,
+        attemptId: "resolve-approve",
+        actor: "owner",
+        at: "2026-01-01T00:02:00.000Z",
+      });
+      assert.equal(approved.status, "approved");
+
+      const denied = yield* executions.approve({
+        projectId: projectA,
+        attemptId: "resolve-deny",
+        actor: "owner",
+        approved: false,
+        at: "2026-01-01T00:03:00.000Z",
+      });
+      assert.equal(denied.status, "rejected");
+
+      // The cards, not only the attempt rows, must move. Falling back to a direct store approval
+      // would leave both cards pending and the attention count unchanged.
+      const resolved = yield* decisions.list(projectA);
+      assert.equal(resolved.attention, 0);
+      const resolvedApprove = resolved.decisions.find(
+        (decision) => decision.decisionId === approveCard.decisionId,
+      )!;
+      const resolvedDeny = resolved.decisions.find(
+        (decision) => decision.decisionId === denyCard.decisionId,
+      )!;
+      assert.equal(resolvedApprove.status, "approved");
+      assert.equal(resolvedApprove.resolvedAt, "2026-01-01T00:02:00.000Z");
+      assert.equal(resolvedApprove.resolutionNote, "Approved by a decision card.");
+      assert.equal(resolvedDeny.status, "denied");
+      assert.equal(resolvedDeny.resolvedAt, "2026-01-01T00:03:00.000Z");
+      assert.equal(resolvedDeny.resolutionNote, "Denied by a decision card.");
+      assert.equal((yield* store.get("resolve-approve"))?.approval_by, "owner");
+      assert.equal((yield* store.get("resolve-deny"))?.status, "rejected");
+
+      const replay = yield* Effect.exit(
+        decisions.resolve({
+          projectId: projectA,
+          decisionId: approveCard.decisionId,
+          action: "approve",
+          actor: "owner",
+          at: "2026-01-01T00:04:00.000Z",
+        }),
+      );
+      assert.isTrue(Exit.isFailure(replay));
+    }).pipe(Effect.provide(integratedLayer)),
+  ),
+);
+
 it.live("rejects an awaiting attempt through the decision path", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -248,6 +541,90 @@ it.live("rejects an awaiting attempt through the decision path", () =>
         }),
       );
       assert.isTrue(Exit.isFailure(decidedAgain));
+    }).pipe(Effect.provide(layer)),
+  ),
+);
+
+it("describes a retry from the previous outcome and failed checks", () => {
+  const context = CortexExecutions.cortexRetryContext({
+    attemptId: "old",
+    taskKey: "P1",
+    status: "blocked",
+    threadId: null,
+    worktreePath: null,
+    approvalBy: "owner",
+    approvalAt: "2026-01-01T00:00:00.000Z",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:01:00.000Z",
+    endReason: "turn_failed",
+    verification: {
+      state: "failed",
+      failed: ["command:1"],
+      unavailable: [],
+      commandFailures: [
+        {
+          check: "command:1",
+          command: "pnpm test",
+          exitCode: 2,
+          timedOut: false,
+          output: "AssertionError\n  at foo.test.ts:1",
+        },
+      ],
+    },
+  });
+  assert.equal(
+    context,
+    [
+      "The previous attempt ended as blocked.",
+      "Previous end reason: turn failed.",
+      "",
+      "Failed verification checks from that attempt:",
+      "- command:1: pnpm test (exit code 2)",
+      "  AssertionError",
+      "    at foo.test.ts:1",
+    ].join("\n"),
+  );
+});
+
+it.live("creates a retry seeded with the rejected attempt's decision", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const store = yield* CortexExecutionStore.CortexExecutionStore;
+      const executions = yield* CortexExecutions.CortexExecutions;
+
+      yield* store.create({
+        attemptId: "retry-old",
+        projectId: projectA,
+        task,
+        at: "2026-01-01T00:00:00.000Z",
+      });
+      yield* store.decide({
+        attemptId: "retry-old",
+        actor: "owner",
+        approved: false,
+        at: "2026-01-01T00:01:00.000Z",
+      });
+
+      const retried = yield* executions.create({
+        projectId: projectA,
+        taskKey: "P1",
+        attemptId: "retry-new",
+        retryOfAttemptId: "retry-old",
+        at: "2026-01-01T00:02:00.000Z",
+      });
+      assert.equal(retried.status, "awaiting_approval");
+      assert.match((yield* store.get("retry-new"))?.task.retryContext ?? "", /ended as rejected/);
+
+      const unfinishedRetry = yield* Effect.exit(
+        executions.create({
+          projectId: projectA,
+          taskKey: "P1",
+          attemptId: "retry-bad",
+          retryOfAttemptId: "retry-new",
+          at: "2026-01-01T00:03:00.000Z",
+        }),
+      );
+      assert.isTrue(Exit.isFailure(unfinishedRetry));
     }).pipe(Effect.provide(layer)),
   ),
 );
@@ -361,6 +738,63 @@ it.live("starts an approved attempt in its project thread worktree", () =>
   ),
 );
 
+it.live("refuses to start when the approved plan task has changed", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const currentPlan = yield* Ref.make(plan);
+      const workspaceLayer = Layer.mock(WorkspaceFileSystem.WorkspaceFileSystem)({
+        readFile: (input) =>
+          Ref.get(currentPlan).pipe(
+            Effect.map((cortexPlan) => ({
+              relativePath: input.relativePath,
+              contents: "",
+              byteLength: 0,
+              truncated: false,
+              exists: true,
+              cortexPlan,
+            })),
+          ),
+      });
+      const testLayer = makeLayer(supervisorLayer, workspaceLayer);
+
+      yield* Effect.gen(function* () {
+        const store = yield* CortexExecutionStore.CortexExecutionStore;
+        const executions = yield* CortexExecutions.CortexExecutions;
+        yield* executions.create({
+          projectId: projectA,
+          taskKey: "P1",
+          attemptId: "plan-drift",
+          at: "2026-01-01T00:20:00.000Z",
+        });
+        yield* executions.approve({
+          projectId: projectA,
+          attemptId: "plan-drift",
+          actor: "owner",
+          at: "2026-01-01T00:21:00.000Z",
+        });
+        yield* Ref.update(currentPlan, (previous) => ({
+          ...previous,
+          tasks: previous.tasks.map((candidate) =>
+            candidate.key === "P1" ? { ...candidate, prompt: "A changed task" } : candidate,
+          ),
+        }));
+
+        const error = yield* executions
+          .start({
+            projectId: projectA,
+            attemptId: "plan-drift",
+            threadId,
+            at: "2026-01-01T00:22:00.000Z",
+          })
+          .pipe(Effect.flip);
+
+        assert.match(error.message, /plan changed/);
+        assert.equal((yield* store.get("plan-drift"))?.status, "approved");
+      }).pipe(Effect.provide(testLayer));
+    }),
+  ),
+);
+
 it.live("forks supervision after starting an approved attempt", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -404,6 +838,38 @@ it.live("forks supervision after starting an approved attempt", () =>
   ),
 );
 
+it.live("streams a snapshot when an attempt is created", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const executions = yield* CortexExecutions.CortexExecutions;
+      const initialSnapshot = yield* Deferred.make<void>();
+      const snapshots = yield* executions.subscribe(projectA).pipe(
+        Stream.tap((result) =>
+          result.attempts.length === 0
+            ? Deferred.succeed(initialSnapshot, undefined).pipe(Effect.asVoid)
+            : Effect.void,
+        ),
+        Stream.take(2),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      // Wait for the empty first snapshot so the create below is seen as a change.
+      yield* Deferred.await(initialSnapshot);
+      yield* executions.create({
+        projectId: projectA,
+        taskKey: "P1",
+        attemptId: "live-1",
+        at: "2026-01-01T00:00:00.000Z",
+      });
+
+      const [initial, update] = Array.from(yield* Fiber.join(snapshots));
+      assert.deepEqual(initial?.attempts, []);
+      assert.equal(update?.attempts[0]?.attemptId, "live-1");
+      assert.equal(update?.attempts[0]?.status, "awaiting_approval");
+    }).pipe(Effect.provide(layer)),
+  ),
+);
+
 it.live("exposes the end reason and the verdict checks in the attempt summary", () =>
   Effect.sync(() => {
     const attempt = {
@@ -415,10 +881,12 @@ it.live("exposes the end reason and the verdict checks in the attempt summary", 
       thread_id: threadId,
       worktree_path: "/worktrees/p1",
       worktree_git_directory: "/repo-a/.git/worktrees/p1",
-      baseline_json: null,
+      baseline_json: JSON.stringify({ head: "b".repeat(40) }),
       approval_by: "owner",
       approval_at: "2026-01-01T00:00:00.000Z",
       verification_baseline_json: null,
+      landing_json: null,
+      landing_failure_json: null,
       verification_json: JSON.stringify({
         evidence: { commands: ["failed"] },
         snapshot: { head: "a".repeat(40), changedPaths: [], digest: "" },
@@ -443,8 +911,9 @@ it.live("exposes the end reason and the verdict checks in the attempt summary", 
       task,
     } as const;
 
-    const summary = CortexExecutions.cortexAttemptSummary(attempt);
+    const summary = cortexAttemptSummary(attempt);
     assert.equal(summary.endReason, "turn_failed");
+    assert.equal(summary.baselineHead, "b".repeat(40));
     assert.deepEqual(summary.verification, {
       state: "failed",
       failed: ["command:1"],
@@ -460,7 +929,7 @@ it.live("exposes the end reason and the verdict checks in the attempt summary", 
       ],
     });
 
-    const open = CortexExecutions.cortexAttemptSummary({
+    const open = cortexAttemptSummary({
       ...attempt,
       status: "running",
       end_reason: null,
@@ -498,7 +967,7 @@ it.live("rejects a second active attempt for the same plan task", () =>
   ),
 );
 
-it.live("refuses to start a task whose plan dependencies are still open", () =>
+it.live("refuses to create an attempt while its plan dependencies are still open", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const blockedPlan: CortexPlanPreview = {
@@ -509,6 +978,7 @@ it.live("refuses to start a task whose plan dependencies are still open", () =>
         completed: [],
         warnings: [],
         validationError: null,
+        dependencyEligibleTaskKeys: ["P5"],
       };
       const testLayer = makeLayer(supervisorLayer, workspaceFileSystemLayerFor(blockedPlan));
 
@@ -516,31 +986,17 @@ it.live("refuses to start a task whose plan dependencies are still open", () =>
         const store = yield* CortexExecutionStore.CortexExecutionStore;
         const executions = yield* CortexExecutions.CortexExecutions;
 
-        yield* executions.create({
-          projectId: projectA,
-          taskKey: "P4",
-          attemptId: "blocked-1",
-          at: "2026-01-01T00:42:00.000Z",
-        });
-        yield* executions.approve({
-          projectId: projectA,
-          attemptId: "blocked-1",
-          actor: "owner",
-          at: "2026-01-01T00:43:00.000Z",
-        });
-
-        const started = yield* Effect.exit(
-          executions.start({
+        const created = yield* Effect.exit(
+          executions.create({
             projectId: projectA,
+            taskKey: "P4",
             attemptId: "blocked-1",
-            threadId,
-            at: "2026-01-01T00:44:00.000Z",
+            at: "2026-01-01T00:42:00.000Z",
           }),
         );
-        assert.isTrue(Exit.isFailure(started));
+        assert.isTrue(Exit.isFailure(created));
         const row = yield* store.get("blocked-1");
-        assert.equal(row?.status, "approved");
-        assert.isNull(row?.thread_id);
+        assert.isNull(row);
       }).pipe(Effect.provide(testLayer));
     }),
   ),

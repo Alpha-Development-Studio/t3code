@@ -1,12 +1,16 @@
 import {
   CortexExecutionEndReason,
   CortexExecutionStatus,
-  CortexPlanTask,
-  type CortexPlanTask as CortexPlanTaskType,
+  CortexExecutionTaskSnapshot,
+  ProjectId,
+  ThreadId,
+  type CortexExecutionTaskSnapshot as CortexExecutionTaskSnapshotType,
+  type CortexCrossReview as CortexCrossReviewType,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { evaluateCortexVerification } from "./CortexVerification.ts";
@@ -26,6 +30,8 @@ const AttemptRow = Schema.Struct({
   approval_at: Schema.NullOr(Schema.String),
   verification_baseline_json: Schema.NullOr(Schema.String),
   verification_json: Schema.NullOr(Schema.String),
+  landing_json: Schema.NullOr(Schema.String),
+  landing_failure_json: Schema.NullOr(Schema.String),
   end_reason: Schema.NullOr(CortexExecutionEndReason),
   created_at: Schema.String,
   updated_at: Schema.String,
@@ -50,11 +56,11 @@ export class CortexExecutionStateError extends Schema.TaggedError<CortexExecutio
 }
 
 export type CortexExecutionAttempt = typeof AttemptRow.Type & {
-  readonly task: CortexPlanTaskType;
+  readonly task: CortexExecutionTaskSnapshotType;
 };
 
 const decodeRow = Schema.decodeUnknownEffect(AttemptRow);
-const taskJson = Schema.fromJsonString(CortexPlanTask);
+const taskJson = Schema.fromJsonString(CortexExecutionTaskSnapshot);
 const decodeTask = Schema.decodeUnknownEffect(taskJson);
 const encodeTask = Schema.encodeEffect(taskJson);
 const encodeVerification = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
@@ -84,7 +90,7 @@ export class CortexExecutionStore extends Context.Service<
     readonly create: (input: {
       readonly attemptId: string;
       readonly projectId: string;
-      readonly task: CortexPlanTaskType;
+      readonly task: CortexExecutionTaskSnapshotType;
       readonly at: string;
     }) => Effect.Effect<void, CortexExecutionStoreError | CortexExecutionStateError>;
     readonly decide: (input: {
@@ -92,6 +98,14 @@ export class CortexExecutionStore extends Context.Service<
       readonly actor: string;
       readonly approved: boolean;
       readonly at: string;
+      readonly notify?: boolean;
+    }) => Effect.Effect<void, CortexExecutionStoreError | CortexExecutionStateError>;
+    /** Edits the plan snapshot only while the attempt is still awaiting a decision. */
+    readonly updateAwaitingTask: (input: {
+      readonly attemptId: string;
+      readonly task: CortexExecutionTaskSnapshotType;
+      readonly at: string;
+      readonly notify?: boolean;
     }) => Effect.Effect<void, CortexExecutionStoreError | CortexExecutionStateError>;
     readonly markRunning: (input: {
       readonly attemptId: string;
@@ -109,6 +123,34 @@ export class CortexExecutionStore extends Context.Service<
       readonly at: string;
       /** The turn's final assistant text, read by the server, for the self-check parser. */
       readonly selfCheckOutput?: string;
+      readonly crossReview?: (input: {
+        readonly projectId: ProjectId;
+        readonly attemptId: string;
+        readonly workerThreadId: ThreadId;
+        readonly worktreePath: string;
+        readonly task: CortexExecutionTaskSnapshotType;
+        readonly diff: string;
+        readonly diffFingerprint: string;
+        readonly selfCheckOutput?: string;
+      }) => Effect.Effect<CortexCrossReviewType>;
+    }) => Effect.Effect<void, CortexExecutionStoreError | CortexExecutionStateError>;
+    /** Records a completed success transition without changing the verified verdict. */
+    readonly markLanded: (input: {
+      readonly attemptId: string;
+      readonly landingJson: string;
+      readonly at: string;
+    }) => Effect.Effect<void, CortexExecutionStoreError | CortexExecutionStateError>;
+    /** Records why automatic landing stopped; a later retry replaces it. */
+    readonly markLandingFailed: (input: {
+      readonly attemptId: string;
+      readonly failureJson: string;
+      readonly at: string;
+    }) => Effect.Effect<void, CortexExecutionStoreError | CortexExecutionStateError>;
+    readonly markLandingUndone: (input: {
+      readonly attemptId: string;
+      readonly landingJson: string;
+      readonly expectedLandingJson: string;
+      readonly at: string;
     }) => Effect.Effect<void, CortexExecutionStoreError | CortexExecutionStateError>;
     readonly recoverInterrupted: (at: string) => Effect.Effect<number, CortexExecutionStoreError>;
     readonly interrupt: (input: {
@@ -122,6 +164,8 @@ export class CortexExecutionStore extends Context.Service<
     readonly listByProject: (
       projectId: string,
     ) => Effect.Effect<ReadonlyArray<CortexExecutionAttempt>, CortexExecutionStoreError>;
+    /** Signals after every committed attempt change; subscribers re-read the rows they need. */
+    readonly changes: PubSub.PubSub<void>;
   }
 >()("t3/workspace/CortexExecutionStore") {}
 
@@ -130,6 +174,8 @@ const make = Effect.gen(function* () {
   const verifier = yield* CortexWorktreeVerification.CortexWorktreeVerification;
   const error = (operation: string) => (cause: unknown) =>
     new CortexExecutionStoreError({ operation, cause });
+  const changes = yield* PubSub.unbounded<void>();
+  const notify = PubSub.publish(changes, undefined).pipe(Effect.asVoid);
 
   const get = Effect.fn("CortexExecutionStore.get")(
     function* (attemptId: string) {
@@ -193,6 +239,7 @@ const make = Effect.gen(function* () {
           ),
       }),
     );
+    yield* notify;
   });
 
   const decide: CortexExecutionStore["Service"]["decide"] = Effect.fn(
@@ -216,6 +263,7 @@ const make = Effect.gen(function* () {
         RETURNING attempt_id`.pipe(Effect.mapError(error("record approval")));
     if (rows.length !== 1)
       return yield* new CortexExecutionStateError({ operation: "record approval" });
+    if (input.notify !== false) yield* notify;
   });
 
   const markRunning: CortexExecutionStore["Service"]["markRunning"] = Effect.fn(
@@ -252,6 +300,26 @@ const make = Effect.gen(function* () {
           AND verification_json IS NULL
         RETURNING attempt_id`.pipe(Effect.mapError(error("start")));
     if (rows.length !== 1) return yield* new CortexExecutionStateError({ operation: "start" });
+    yield* notify;
+  });
+
+  const updateAwaitingTask: CortexExecutionStore["Service"]["updateAwaitingTask"] = Effect.fn(
+    "CortexExecutionStore.updateAwaitingTask",
+  )(function* (input) {
+    const attempt = yield* get(input.attemptId);
+    if (!attempt || attempt.status !== "awaiting_approval") {
+      return yield* new CortexExecutionStateError({ operation: "edit an awaiting task" });
+    }
+    const encodedTask = yield* encodeTask(input.task).pipe(Effect.mapError(error("edit task")));
+    const rows = yield* sql`UPDATE cortex_execution_attempts
+        SET task_json = ${encodedTask}, updated_at = ${input.at}
+        WHERE attempt_id = ${input.attemptId} AND status = 'awaiting_approval'
+          AND task_json = ${attempt.task_json} AND updated_at = ${attempt.updated_at}
+        RETURNING attempt_id`.pipe(Effect.mapError(error("edit task")));
+    if (rows.length !== 1) {
+      return yield* new CortexExecutionStateError({ operation: "edit an awaiting task" });
+    }
+    if (input.notify !== false) yield* notify;
   });
 
   const beginVerification: CortexExecutionStore["Service"]["beginVerification"] = Effect.fn(
@@ -285,6 +353,7 @@ const make = Effect.gen(function* () {
         RETURNING attempt_id`.pipe(Effect.mapError(error("begin verification")));
     if (rows.length !== 1)
       return yield* new CortexExecutionStateError({ operation: "begin verification" });
+    yield* notify;
   });
 
   /**
@@ -310,19 +379,88 @@ const make = Effect.gen(function* () {
     const startedFrom = yield* decodeSnapshot(attempt.verification_baseline_json).pipe(
       Effect.mapError(error("finish verification")),
     );
-    const { evidence, snapshot, commandFailures } = yield* verifier.inspect({
+    const inspection = yield* verifier.inspect({
       baseline,
       task: attempt.task,
       ...(input.selfCheckOutput === undefined ? {} : { selfCheckOutput: input.selfCheckOutput }),
     });
+    let crossReview: CortexCrossReviewType | undefined;
+    if (attempt.task.crossReview) {
+      const unavailable = (
+        failureReason: CortexCrossReviewType["failureReason"],
+        summary: string,
+      ): CortexCrossReviewType => ({
+        status: "unavailable",
+        summary,
+        findings: [],
+        ...(inspection.reviewDiffFingerprint === null ||
+        inspection.reviewDiffFingerprint === undefined
+          ? {}
+          : { diffFingerprint: inspection.reviewDiffFingerprint }),
+        ...(failureReason === undefined ? {} : { failureReason }),
+        reviewedAt: input.at,
+      });
+      if (
+        inspection.evidence.secrets !== "passed" ||
+        inspection.reviewDiff === null ||
+        inspection.reviewDiff === undefined ||
+        inspection.reviewDiffFingerprint === null ||
+        inspection.reviewDiffFingerprint === undefined ||
+        attempt.thread_id === null ||
+        attempt.worktree_path === null
+      ) {
+        const failureReason =
+          inspection.reviewDiffFailure ??
+          (inspection.evidence.secrets === "passed" ? "diff-unavailable" : "precheck-failed");
+        crossReview = unavailable(
+          failureReason,
+          "Cross-review could not run because its verification preconditions were unavailable.",
+        );
+      } else if (input.crossReview === undefined) {
+        crossReview = unavailable(
+          "provider-unavailable",
+          "No independent reviewer was available for this attempt.",
+        );
+      } else {
+        crossReview = yield* input
+          .crossReview({
+            projectId: ProjectId.make(attempt.project_id),
+            attemptId: attempt.attempt_id,
+            workerThreadId: ThreadId.make(attempt.thread_id),
+            worktreePath: attempt.worktree_path,
+            task: attempt.task,
+            diff: inspection.reviewDiff,
+            diffFingerprint: inspection.reviewDiffFingerprint,
+            ...(input.selfCheckOutput === undefined
+              ? {}
+              : { selfCheckOutput: input.selfCheckOutput }),
+          })
+          .pipe(
+            Effect.catchCause((cause) =>
+              Effect.gen(function* () {
+                yield* Effect.logWarning("Cortex cross-review callback failed.", {
+                  attemptId: input.attemptId,
+                  cause,
+                });
+                return unavailable(
+                  "reviewer-failed",
+                  "The independent review could not be completed.",
+                );
+              }),
+            ),
+          );
+      }
+    }
+    const evidence = {
+      ...inspection.evidence,
+      ...(crossReview === undefined ? {} : { crossReview: crossReview.status }),
+    };
+    const { snapshot, commandFailures } = inspection;
     // The worktree must still hold exactly what was observed when verification started. A worker
     // or another process editing files mid-check makes every result from this pass unusable.
     const stable =
-      snapshot !== null &&
-      snapshot.head === startedFrom.head &&
-      snapshot.digest === startedFrom.digest &&
-      snapshot.changedPaths.length === startedFrom.changedPaths.length &&
-      snapshot.changedPaths.every((path, index) => path === startedFrom.changedPaths[index]);
+      CortexWorktreeVerification.sameSnapshot(snapshot, startedFrom) &&
+      CortexWorktreeVerification.sameSnapshot(yield* verifier.observe(baseline), startedFrom);
     const evaluated = evaluateCortexVerification(
       {
         commands: attempt.task.verification,
@@ -332,7 +470,7 @@ const make = Effect.gen(function* () {
         researchCitations: attempt.task.taskType === "research",
       },
       stable ? evidence : { ...evidence, changeTracking: "unavailable" },
-      { gitChecksRequired: true, filePolicyConfigured: true },
+      { gitChecksRequired: true, filePolicyConfigured: evidence.filePolicy !== undefined },
     );
     const unavailable = stable
       ? evaluated.unavailable
@@ -340,15 +478,14 @@ const make = Effect.gen(function* () {
     const verdict = {
       failed: evaluated.failed,
       unavailable: [...new Set(unavailable)],
-      // An unavailable check no longer decides the outcome, but a worktree that moved under the
-      // checks invalidates an otherwise proven pass.
-      state: evaluated.state === "passed" && !stable ? "unavailable" : evaluated.state,
+      state: evaluated.state,
       ...(commandFailures.length === 0 ? {} : { commandFailures }),
     } as const;
     const result = yield* encodeVerification({
       evidence: stable ? evidence : { ...evidence, changeTracking: "unavailable" },
       snapshot,
       verdict,
+      ...(crossReview === undefined ? {} : { crossReview }),
     }).pipe(Effect.mapError(error("finish verification")));
     const status = verdict.state === "passed" ? "verified" : "blocked";
     const rows = yield* sql`UPDATE cortex_execution_attempts
@@ -364,12 +501,51 @@ const make = Effect.gen(function* () {
         RETURNING attempt_id`.pipe(Effect.mapError(error("finish verification")));
     if (rows.length !== 1)
       return yield* new CortexExecutionStateError({ operation: "finish verification" });
+    yield* notify;
   });
 
   /**
    * Startup recovery. Any approval issued before the restart is void: the plan, worktree and
    * process epoch it referred to cannot be assumed to still hold.
    */
+  const markLanded: CortexExecutionStore["Service"]["markLanded"] = Effect.fn(
+    "CortexExecutionStore.markLanded",
+  )(function* (input) {
+    const rows = yield* sql`UPDATE cortex_execution_attempts
+        SET landing_json = ${input.landingJson}, landing_failure_json = NULL,
+          updated_at = ${input.at}
+        WHERE attempt_id = ${input.attemptId} AND status = 'verified' AND landing_json IS NULL
+        RETURNING attempt_id`.pipe(Effect.mapError(error("land")));
+    if (rows.length !== 1)
+      return yield* new CortexExecutionStateError({ operation: "record landing" });
+    yield* notify;
+  });
+
+  const markLandingFailed: CortexExecutionStore["Service"]["markLandingFailed"] = Effect.fn(
+    "CortexExecutionStore.markLandingFailed",
+  )(function* (input) {
+    const rows = yield* sql`UPDATE cortex_execution_attempts
+        SET landing_failure_json = ${input.failureJson}, updated_at = ${input.at}
+        WHERE attempt_id = ${input.attemptId} AND status = 'verified' AND landing_json IS NULL
+        RETURNING attempt_id`.pipe(Effect.mapError(error("record landing failure")));
+    if (rows.length !== 1)
+      return yield* new CortexExecutionStateError({ operation: "record landing failure" });
+    yield* notify;
+  });
+
+  const markLandingUndone: CortexExecutionStore["Service"]["markLandingUndone"] = Effect.fn(
+    "CortexExecutionStore.markLandingUndone",
+  )(function* (input) {
+    const rows = yield* sql`UPDATE cortex_execution_attempts
+        SET landing_json = ${input.landingJson}, updated_at = ${input.at}
+        WHERE attempt_id = ${input.attemptId} AND status = 'verified'
+          AND landing_json IS ${input.expectedLandingJson}
+        RETURNING attempt_id`.pipe(Effect.mapError(error("undo landing")));
+    if (rows.length !== 1)
+      return yield* new CortexExecutionStateError({ operation: "undo landing" });
+    yield* notify;
+  });
+
   const recoverInterrupted: CortexExecutionStore["Service"]["recoverInterrupted"] = Effect.fn(
     "CortexExecutionStore.recoverInterrupted",
   )(
@@ -377,6 +553,7 @@ const make = Effect.gen(function* () {
       const rows = yield* sql`UPDATE cortex_execution_attempts SET status = 'interrupted',
         end_reason = 'server_restart', updated_at = ${at}
         WHERE status IN ('awaiting_approval', 'approved', 'running', 'verifying') RETURNING attempt_id`;
+      if (rows.length > 0) yield* notify;
       return rows.length;
     },
     Effect.mapError(error("recover")),
@@ -387,21 +564,27 @@ const make = Effect.gen(function* () {
   )(function* (input) {
     const rows = yield* sql`UPDATE cortex_execution_attempts SET status = 'interrupted',
         end_reason = ${input.reason}, updated_at = ${input.at}
-        WHERE attempt_id = ${input.attemptId} AND status IN ('running', 'verifying')
+        WHERE attempt_id = ${input.attemptId} AND status IN ('approved', 'running', 'verifying')
         RETURNING attempt_id`.pipe(Effect.mapError(error("interrupt")));
     if (rows.length !== 1) return yield* new CortexExecutionStateError({ operation: "interrupt" });
+    yield* notify;
   });
 
   return CortexExecutionStore.of({
     create,
     decide,
+    updateAwaitingTask,
     markRunning,
     beginVerification,
     finishVerification,
+    markLanded,
+    markLandingFailed,
+    markLandingUndone,
     recoverInterrupted,
     interrupt,
     get,
     listByProject,
+    changes,
   });
 });
 

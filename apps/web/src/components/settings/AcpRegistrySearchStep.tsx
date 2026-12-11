@@ -15,7 +15,7 @@ import type {
   EnvironmentId,
   ProviderInstanceConfig,
 } from "@t3tools/contracts";
-import { ExternalLinkIcon, SearchIcon } from "lucide-react";
+import { ChevronDownIcon, ExternalLinkIcon, SearchIcon } from "lucide-react";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { type FormEvent, useState } from "react";
 
@@ -27,9 +27,14 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { Alert, AlertDescription } from "../ui/alert";
 import { Button } from "../ui/button";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group";
+import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { ScrollArea } from "../ui/scroll-area";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
-import { isConfiguredAcpRegistryAgent } from "./AddProviderInstanceDialog.logic";
+import {
+  DEVIN_ACP_PROFILES,
+  isConfiguredAcpRegistryAgent,
+  type DevinAcpProfile,
+} from "./AddProviderInstanceDialog.logic";
 import { ProviderDriverKind } from "@t3tools/contracts";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { providerClients } from "./providerDriverMeta";
@@ -137,7 +142,7 @@ interface AcpRegistrySearchStepProps {
   readonly providerInstances: Readonly<Record<string, ProviderInstanceConfig>>;
   readonly onPrepared: (agent: AcpRegistrySearchAgent) => void;
   readonly onManualConfiguration: () => void;
-  readonly onLocalConfiguration?: () => void;
+  readonly onLocalConfiguration?: (profile?: DevinAcpProfile) => void;
 }
 
 export function AcpRegistrySearchStep({
@@ -201,13 +206,31 @@ export function AcpRegistrySearchStep({
         {onLocalConfiguration ? (
           <Button
             disabled={preparingId !== null}
-            onClick={onLocalConfiguration}
+            onClick={() => onLocalConfiguration()}
             size="sm"
             type="button"
             variant="outline"
           >
             <T>Local ACP command</T>
           </Button>
+        ) : null}
+        {onLocalConfiguration ? (
+          <Menu>
+            <MenuTrigger
+              disabled={!canManageProviders || preparingId !== null}
+              render={<Button size="sm" type="button" variant="outline" />}
+            >
+              {gt("Installed Devin CLI")}
+              <ChevronDownIcon />
+            </MenuTrigger>
+            <MenuPopup align="end">
+              {DEVIN_ACP_PROFILES.map((profile) => (
+                <MenuItem key={profile} onClick={() => onLocalConfiguration(profile)}>
+                  {profile === "default" ? gt("Default") : <code>{profile}</code>}
+                </MenuItem>
+              ))}
+            </MenuPopup>
+          </Menu>
         ) : null}
       </form>
 

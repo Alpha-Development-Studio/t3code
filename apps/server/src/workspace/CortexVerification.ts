@@ -25,11 +25,11 @@ export interface CortexVerificationVerdict {
   readonly unavailable: ReadonlyArray<string>;
 }
 
-/**
- * Only a failed check blocks. A check this server cannot perform is recorded as unavailable and
- * does not decide the outcome, and supporting evidence (Git bookkeeping, a safety scan) can never
- * verify on its own: at least one decisive check has to pass before the verdict is `passed`.
- */
+export function hasCortexCitation(output: string): boolean {
+  return /https?:\/\/[^\s<>"'`]+/i.test(output);
+}
+
+// Git bookkeeping alone does not verify a task. A decisive check must pass and required checks must be available.
 export function evaluateCortexVerification(
   spec: CortexVerificationSpec,
   evidence: CortexVerificationEvidence,
@@ -42,7 +42,9 @@ export function evaluateCortexVerification(
     if (status === "failed") failed.push(name);
     else if (status === "passed") {
       if (decisive) proven += 1;
-    } else unavailable.push(name);
+    } else {
+      unavailable.push(name);
+    }
   };
   const configured =
     spec.commands.length > 0 ||
@@ -66,13 +68,22 @@ export function evaluateCortexVerification(
   if (spec.requireChanges) record("changes", evidence.changes);
   if (spec.selfCheck) record("self-check", evidence.selfCheck, true);
   if (spec.crossReview) {
-    if (evidence.changeTracking !== "passed" || evidence.secrets !== "passed") {
-      unavailable.push("cross-review");
-    } else record("cross-review", evidence.crossReview, true);
+    record(
+      "cross-review",
+      evidence.changeTracking !== "passed" || evidence.secrets !== "passed"
+        ? "unavailable"
+        : evidence.crossReview,
+      true,
+    );
   }
   if (spec.researchCitations) record("research-citations", evidence.researchCitations, true);
   return {
-    state: failed.length > 0 ? "failed" : proven > 0 ? "passed" : "unavailable",
+    state:
+      failed.length > 0
+        ? "failed"
+        : proven > 0 && unavailable.length === 0
+          ? "passed"
+          : "unavailable",
     failed,
     unavailable,
   };

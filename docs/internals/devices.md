@@ -47,7 +47,7 @@ the device's machine, which Expo does not expose, so they are unavailable there.
 ## Simlock hosts lease through the agent-device front
 
 A [Simlock host](../../apps/server/src/device/SimlockDeviceHost.ts) (alpha) opens a
-device by running T3's own agent-device CLI against the gateway's agent-device
+device by running AlphaCode's own agent-device CLI against the gateway's agent-device
 front (`connect proxy`, then `open`), not with Simlock's lease HTTP API:
 agent-device cannot adopt a lease it did not allocate. The lease is bound to
 that one agent-device session and to the directory `open` ran in, so
@@ -89,7 +89,7 @@ upgrades for `/api`, not only `/ws`.
 
 serve-sim's preview drives its Tools panel by sending shell commands over that
 same exec channel. Proxying it, even allowlisted, would hand any environment
-session arbitrary command execution on the host, so T3 does not. The
+session arbitrary command execution on the host, so AlphaCode does not. The
 [`device.action`](../../apps/server/src/device/DeviceActions.ts) RPC runs the
 underlying `simctl`, `adb`, and serve-sim helper binaries itself through
 `DeviceHostReady.run`, one typed action per control, and returns the settings

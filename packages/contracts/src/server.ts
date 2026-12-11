@@ -250,6 +250,8 @@ export const ServerProvider = Schema.Struct({
   supportedRuntimeModes: Schema.optional(ForwardCompatibleArray(RuntimeMode)),
   supportsConversationRollback: Schema.optional(Schema.Boolean),
   supportsTextGeneration: Schema.optional(Schema.Boolean),
+  // Omitted for general agents; specialized launch modes may not produce code review verdicts.
+  reviewSuitability: Schema.optionalKey(Schema.Literals(["specialized", "unsupported"])),
   setup: Schema.optional(
     Schema.Struct({
       canAuthenticate: Schema.Boolean,

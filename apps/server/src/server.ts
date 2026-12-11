@@ -131,8 +131,16 @@ import * as ProjectFaviconResolver from "./project/ProjectFaviconResolver.ts";
 import * as T3ProjectFileLoader from "./project/T3ProjectFileLoader.ts";
 import * as RepositoryIdentityResolver from "./project/RepositoryIdentityResolver.ts";
 import * as CortexAttemptSupervisor from "./workspace/CortexAttemptSupervisor.ts";
+import * as CortexAutopilot from "./workspace/CortexAutopilot.ts";
+import * as CortexAutopilotStore from "./workspace/CortexAutopilotStore.ts";
+import * as CortexCrossReview from "./workspace/CortexCrossReview.ts";
+import * as CortexDecisionRecovery from "./workspace/CortexDecisionRecovery.ts";
+import * as CortexDecisions from "./workspace/CortexDecisions.ts";
+import * as CortexDecisionStore from "./workspace/CortexDecisionStore.ts";
 import * as CortexExecutionRecovery from "./workspace/CortexExecutionRecovery.ts";
 import * as CortexExecutions from "./workspace/CortexExecutions.ts";
+import * as CortexSuccessTransition from "./workspace/CortexSuccessTransition.ts";
+import * as CortexWorktreeVerification from "./workspace/CortexWorktreeVerification.ts";
 import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
 import * as KnownWorkspaces from "./workspace/KnownWorkspaces.ts";
 import * as WorkspaceFileSystem from "./workspace/WorkspaceFileSystem.ts";
@@ -558,10 +566,39 @@ const layerWorkspace = Layer.mergeAll(
   layerWorkspaceFileSystem,
 );
 
-const layerCortexExecution = CortexExecutions.layer.pipe(
-  Layer.provideMerge(
-    CortexAttemptSupervisor.layer.pipe(Layer.provideMerge(CortexExecutionRecovery.layer)),
-  ),
+const layerCortexData = CortexExecutionRecovery.layer;
+const layerCortexSuccessTransition = CortexSuccessTransition.layer.pipe(
+  Layer.provide(layerCortexData),
+  Layer.provide(CortexWorktreeVerification.layer),
+);
+const layerCortexDecisions = CortexDecisions.layer.pipe(
+  Layer.provideMerge(layerCortexData),
+  Layer.provideMerge(CortexDecisionStore.layer),
+  Layer.provide(layerCortexSuccessTransition),
+  Layer.provide(ProcessRunner.layer),
+  Layer.provide(RuntimeLayer.layerProjectService),
+);
+const layerCortexAttempt = CortexAttemptSupervisor.layer.pipe(
+  Layer.provideMerge(layerCortexData),
+  Layer.provideMerge(layerCortexSuccessTransition),
+  Layer.provideMerge(layerCortexDecisions),
+  Layer.provide(CortexCrossReview.layer),
+);
+const layerCortexExecutions = CortexExecutions.layer.pipe(
+  Layer.provideMerge(layerCortexAttempt),
+  Layer.provideMerge(layerCortexDecisions),
+);
+const layerCortexAutopilot = CortexAutopilot.layer.pipe(
+  Layer.provideMerge(CortexAutopilotStore.layer),
+  Layer.provideMerge(layerCortexExecutions),
+);
+const layerCortexDecisionRecovery = CortexDecisionRecovery.layer.pipe(
+  Layer.provide(layerCortexDecisions),
+);
+const layerCortexExecution = Layer.mergeAll(
+  layerCortexExecutions,
+  layerCortexAutopilot,
+  layerCortexDecisionRecovery,
 );
 
 const layerProjectFaviconResolver = ProjectFaviconResolver.layer.pipe(

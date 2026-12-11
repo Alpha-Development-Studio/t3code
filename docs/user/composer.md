@@ -54,7 +54,7 @@ before an upload finishes requires you to attach that file again.
 You can drag or paste images into the web or desktop composer. HEIC and HEIF
 photos are converted to JPEG there and when selected from the mobile photo
 library; photos over the image limit are also resized to fit. On mobile, you can
-also send files to T3 Code through another app's system share sheet.
+also send files to AlphaCode through another app's system share sheet.
 On Android, you can also drag images from another app into the message input
 in split screen.
 
@@ -120,7 +120,7 @@ instance:
 
 ## Model defaults
 
-T3 Code remembers your provider, model, and model options for new threads. A
+AlphaCode remembers your provider, model, and model options for new threads. A
 project's configured model takes precedence; resetting that project setting
 returns to the remembered selection.
 
@@ -164,7 +164,7 @@ Turn on **Suggest next prompt** in Settings > Labs. After a Claude or Codex turn
 empty composer shows a predicted next message. Press `Tab` to fill it in, then edit or send it, or
 press `Escape` to dismiss it. Each suggestion is one extra request that reuses the turn's prompt
 cache, so it uses a little of your plan's usage. Claude skips suggestions on the first turn of a
-thread and near usage limits. Codex needs version 0.165 or later; if T3 Code manages
+thread and near usage limits. Codex needs version 0.165 or later; if AlphaCode manages
 Codex, update it in Settings > Providers. Codex follows a change to the setting at once; open Claude
 threads follow it after they restart. Suggestions show on web and desktop.
 
@@ -217,7 +217,7 @@ speech recognition. If the chosen environment disconnects, dictation stops; it n
 switches hosts. Choose **This device** to revoke access and discard pending audio.
 For [cloud dictation](./voice-input.md#choose-where-audio-goes), open **Cloud providers**
 under the environment in **Settings → Voice** and confirm which provider may receive recordings.
-On Android, keep T3 Code open while recording and transcribing.
+On Android, keep AlphaCode open while recording and transcribing.
 
 On-device dictation may need a network connection to download a speech model the
 first time. After that it works offline for that language. iPhone dictates in the
@@ -240,7 +240,7 @@ microphone on iOS. Swipe a device left to forget it. Android may use another inp
 when the preferred microphone cannot be routed. Devices with the same name may share
 a saved preference, but simultaneous same-name inputs remain separately selectable.
 
-T3 Code deletes the temporary recording from your phone after transcription or
+AlphaCode deletes the temporary recording from your phone after transcription or
 cancellation. The transcript stays in your draft until you send the message to the agent.
 
 ## Queued messages
@@ -287,16 +287,16 @@ After you add or change skills, plugins, or MCP servers, use **Restart agent
 session** in the command palette on web and desktop. The conversation continues,
 and your next message starts the agent again with the new setup.
 
-Provider commands must start the message to run. T3 Code commands such as
+Provider commands must start the message to run. AlphaCode commands such as
 `/model` and skill mentions work on any line.
 
 ### Shared project skills
 
 Put a skill once in `.agents/skills/<name>/SKILL.md` and every provider lists it in the
-`$` menu. T3 Code merges that folder into each provider's catalog, and a project skill
+`$` menu. AlphaCode merges that folder into each provider's catalog, and a project skill
 with the same name replaces the provider's copy.
 
-Some providers read skills from their own project folder instead. Start the T3 Code
+Some providers read skills from their own project folder instead. Start the AlphaCode
 server with `T3_SYNC_PROJECT_SKILLS=1` to copy the shared catalog into those folders
 before an agent session starts and when a workspace snapshot refreshes:
 
@@ -306,16 +306,16 @@ before an agent session starts and when a workspace snapshot refreshes:
 Antigravity, Cursor, fx, and Pi already read `.agents/skills` themselves, and Codex has
 no project skill folder, so nothing is copied for those providers.
 
-The copy is opt-in and only fills in missing skills. T3 Code never overwrites a copy it
+The copy is opt-in and only fills in missing skills. AlphaCode never overwrites a copy it
 did not create. If the provider's folder already has a skill with the same name, or you
-edit a skill T3 Code copied, T3 Code preserves that copy as a conflict, reports it in
+edit a skill AlphaCode copied, AlphaCode preserves that copy as a conflict, reports it in
 the server log and in the provider's status under Settings → Providers, and never
-overwrites or removes it. Copies T3 Code created are tracked in `.t3-managed.json` with a
+overwrites or removes it. Copies AlphaCode created are tracked in `.t3-managed.json` with a
 content digest, so later syncs update only untouched copies and never delete a skill you
 added. Delete a conflicting copy to let the next sync recreate it from the shared skill.
 If you remove or rename a shared skill, its old tracked copy is removed on the next sync;
 a renamed skill is copied under its new name. When a copy exists, the provider's own skill invocation runs it, so the
-skill behaves the same inside and outside T3 Code.
+skill behaves the same inside and outside AlphaCode.
 
 Send `/compact` in an existing conversation to reduce context usage when the
 provider supports it.
@@ -398,7 +398,7 @@ exist only as chips: deleting a file's last chip removes the file from the messa
 Copy text that holds chips and paste it into another draft, in the same thread or another one,
 and the chips come along with what they point to. Images and files are fetched again from the
 environment they came from; while that happens the chip shows a dashed outline, and if it cannot
-complete T3 Code tells you and leaves the chip for you to remove or replace. A chip whose
+complete AlphaCode tells you and leaves the chip for you to remove or replace. A chip whose
 context is no longer available shows the same dashed outline; hover it for what to do.
 
 Copying a message with the copy button, or copying text out of it, gives other apps readable
@@ -447,7 +447,7 @@ styles, or images from neighboring files.
 
 On web and desktop, HTML and PDF files open as rendered pages. Switch an HTML
 file to source view to read its markup; a link to a specific line opens source
-automatically. HTML previews cannot access your T3 Code session.
+automatically. HTML previews cannot access your AlphaCode session.
 
 The file viewer recognizes images, HTML, and PDF files by their filename extension,
 including filenames or folders containing `#` or `?`.

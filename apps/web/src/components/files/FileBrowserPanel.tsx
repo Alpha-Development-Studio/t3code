@@ -179,6 +179,19 @@ export default function FileBrowserPanel({
     isPending,
     loadingDirectories,
   } = useDirectoryEntries(environmentId, cwd);
+  const hasCortexDirectory = directoryEntries.some(
+    (entry) => entry.path === ".cortex" && entry.kind === "directory",
+  );
+  const cortexDocuments = ["plan.md", "changelog.md"].filter((name) =>
+    directoryEntries.some((entry) => entry.path === `.cortex/${name}` && entry.kind === "file"),
+  );
+  const loadCortexDocuments = useEffectEvent(() => {
+    void load(".cortex");
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads existing Cortex documents once per workspace
+  useEffect(() => {
+    if (hasCortexDirectory && !hostFolder) loadCortexDocuments();
+  }, [hasCortexDirectory, hostFolder]);
   const [query, setQuery] = useState("");
   const [expandAll, setExpandAll] = useState(false);
   const pathSearch = useProjectPathSearch(
@@ -590,6 +603,21 @@ export default function FileBrowserPanel({
           </Tooltip>
         ) : null}
       </div>
+      {!hostFolder && !query.trim() && cortexDocuments.length > 0 ? (
+        <div className="flex flex-wrap gap-1 border-b border-border/60 px-2 py-1">
+          {cortexDocuments.map((name) => (
+            <Button
+              key={name}
+              type="button"
+              size="xs"
+              variant="ghost"
+              onClick={() => onOpenFile(`.cortex/${name}`)}
+            >
+              {`.cortex/${name}`}
+            </Button>
+          ))}
+        </div>
+      ) : null}
       {error || pathSearch.error ? (
         <button
           type="button"

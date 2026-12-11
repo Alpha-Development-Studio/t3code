@@ -3,8 +3,13 @@ import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import { msg } from "gt-react";
 import {
   type CortexExecutionAttemptSummary,
+  type CortexAutopilotSummary,
+  type CortexDecision,
+  type CortexDecisionPolicy,
   type EnvironmentId,
+  type ProjectCortexDecisionsResult,
   type ProjectCortexExecutionsResult,
+  type ProjectCortexAutopilotsResult,
   type ProjectId,
   type ProjectListEntriesResult,
   ProjectReadFileError,
@@ -33,7 +38,19 @@ const EMPTY_PROJECT_FILE_QUERY_ATOM = Atom.make(
 const EMPTY_CORTEX_EXECUTIONS_QUERY_ATOM = Atom.make(
   AsyncResult.initial<ProjectCortexExecutionsResult, never>(false),
 ).pipe(Atom.withLabel("project-cortex-executions-query:empty"));
+const EMPTY_CORTEX_AUTOPILOTS_QUERY_ATOM = Atom.make(
+  AsyncResult.initial<ProjectCortexAutopilotsResult, never>(false),
+).pipe(Atom.withLabel("project-cortex-autopilots-query:empty"));
+const EMPTY_CORTEX_DECISIONS_QUERY_ATOM = Atom.make(
+  AsyncResult.initial<ProjectCortexDecisionsResult, never>(false),
+).pipe(Atom.withLabel("project-cortex-decisions-query:empty"));
 const EMPTY_CORTEX_ATTEMPTS: ReadonlyArray<CortexExecutionAttemptSummary> = [];
+const EMPTY_CORTEX_AUTOPILOT_RUNS: ReadonlyArray<CortexAutopilotSummary> = [];
+const EMPTY_CORTEX_DECISIONS: ReadonlyArray<CortexDecision> = [];
+const EMPTY_CORTEX_DECISION_POLICY: CortexDecisionPolicy = {
+  autoApproveRisk: "none",
+  commandAllowlist: [],
+};
 export function optimisticFileAtom(
   environmentId: EnvironmentId,
   cwd: string,
@@ -98,22 +115,122 @@ export function useProjectCortexExecutionsQuery(
 ) {
   const fileAccess = useFilesystemReadAccess(environmentId, resolve);
   const canQuery = enabled && projectId !== undefined && fileAccess.canReadFiles;
-  const atom = canQuery
+  // The server streams a fresh snapshot after each attempt transition. The one-shot query stays
+  // as a fallback, so a manual refresh still produces a snapshot when the stream is unavailable.
+  const liveAtom = canQuery
+    ? projectEnvironment.cortexExecutionsLive({ environmentId, input: { projectId } })
+    : EMPTY_CORTEX_EXECUTIONS_QUERY_ATOM;
+  const fallbackAtom = canQuery
     ? projectEnvironment.listCortexExecutions({ environmentId, input: { projectId } })
     : EMPTY_CORTEX_EXECUTIONS_QUERY_ATOM;
-  const result = useAtomValue(atom);
-  const refreshAtom = useAtomRefresh(atom);
-  const data = AsyncResult.getOrElse(result, () => null);
+  const liveResult = useAtomValue(liveAtom);
+  const fallbackResult = useAtomValue(fallbackAtom);
+  const refreshLiveAtom = useAtomRefresh(liveAtom);
+  const refreshFallbackAtom = useAtomRefresh(fallbackAtom);
+  const liveData = AsyncResult.getOrElse(liveResult, () => null);
+  const data = liveData ?? AsyncResult.getOrElse(fallbackResult, () => null);
   return {
     attempts: data?.attempts ?? EMPTY_CORTEX_ATTEMPTS,
     error:
       !enabled || projectId === undefined || fileAccess.isPending
         ? null
         : canQuery
-          ? errorMessage(failureCause(result), resolve)
+          ? (errorMessage(failureCause(liveResult), resolve) ??
+            errorMessage(failureCause(fallbackResult), resolve))
           : (fileAccess.error ?? resolve(msg("This connection cannot read host files."))),
-    isPending: enabled && projectId !== undefined && (fileAccess.isPending || result.waiting),
-    refresh: () => refreshAtom(),
+    isPending:
+      enabled &&
+      projectId !== undefined &&
+      (fileAccess.isPending ||
+        (data === null && (liveResult._tag === "Initial" || fallbackResult._tag === "Initial"))),
+    refresh: () => {
+      refreshLiveAtom();
+      refreshFallbackAtom();
+    },
+  };
+}
+
+export function useProjectCortexAutopilotsQuery(
+  environmentId: EnvironmentId,
+  projectId: ProjectId | undefined,
+  enabled = true,
+  resolve: MessageResolver = m,
+) {
+  const fileAccess = useFilesystemReadAccess(environmentId, resolve);
+  const canQuery = enabled && projectId !== undefined && fileAccess.canReadFiles;
+  const liveAtom = canQuery
+    ? projectEnvironment.cortexAutopilotsLive({ environmentId, input: { projectId } })
+    : EMPTY_CORTEX_AUTOPILOTS_QUERY_ATOM;
+  const fallbackAtom = canQuery
+    ? projectEnvironment.listCortexAutopilots({ environmentId, input: { projectId } })
+    : EMPTY_CORTEX_AUTOPILOTS_QUERY_ATOM;
+  const liveResult = useAtomValue(liveAtom);
+  const fallbackResult = useAtomValue(fallbackAtom);
+  const refreshLiveAtom = useAtomRefresh(liveAtom);
+  const refreshFallbackAtom = useAtomRefresh(fallbackAtom);
+  const liveData = AsyncResult.getOrElse(liveResult, () => null);
+  const data = liveData ?? AsyncResult.getOrElse(fallbackResult, () => null);
+  return {
+    runs: data?.runs ?? EMPTY_CORTEX_AUTOPILOT_RUNS,
+    error:
+      !enabled || projectId === undefined || fileAccess.isPending
+        ? null
+        : canQuery
+          ? (errorMessage(failureCause(liveResult), resolve) ??
+            errorMessage(failureCause(fallbackResult), resolve))
+          : (fileAccess.error ?? resolve(msg("This connection cannot read host files."))),
+    isPending:
+      enabled &&
+      projectId !== undefined &&
+      (fileAccess.isPending ||
+        (data === null && (liveResult._tag === "Initial" || fallbackResult._tag === "Initial"))),
+    refresh: () => {
+      refreshLiveAtom();
+      refreshFallbackAtom();
+    },
+  };
+}
+
+export function useProjectCortexDecisionsQuery(
+  environmentId: EnvironmentId,
+  projectId: ProjectId | undefined,
+  enabled = true,
+  resolve: MessageResolver = m,
+) {
+  const fileAccess = useFilesystemReadAccess(environmentId, resolve);
+  const canQuery = enabled && projectId !== undefined && fileAccess.canReadFiles;
+  const liveAtom = canQuery
+    ? projectEnvironment.cortexDecisionsLive({ environmentId, input: { projectId } })
+    : EMPTY_CORTEX_DECISIONS_QUERY_ATOM;
+  const fallbackAtom = canQuery
+    ? projectEnvironment.listCortexDecisions({ environmentId, input: { projectId } })
+    : EMPTY_CORTEX_DECISIONS_QUERY_ATOM;
+  const liveResult = useAtomValue(liveAtom);
+  const fallbackResult = useAtomValue(fallbackAtom);
+  const refreshLiveAtom = useAtomRefresh(liveAtom);
+  const refreshFallbackAtom = useAtomRefresh(fallbackAtom);
+  const liveData = AsyncResult.getOrElse(liveResult, () => null);
+  const data = liveData ?? AsyncResult.getOrElse(fallbackResult, () => null);
+  return {
+    decisions: data?.decisions ?? EMPTY_CORTEX_DECISIONS,
+    attention: data?.attention ?? 0,
+    policy: data?.policy ?? EMPTY_CORTEX_DECISION_POLICY,
+    error:
+      !enabled || projectId === undefined || fileAccess.isPending
+        ? null
+        : canQuery
+          ? (errorMessage(failureCause(liveResult), resolve) ??
+            errorMessage(failureCause(fallbackResult), resolve))
+          : (fileAccess.error ?? resolve(msg("This connection cannot read host files."))),
+    isPending:
+      enabled &&
+      projectId !== undefined &&
+      (fileAccess.isPending ||
+        (data === null && (liveResult._tag === "Initial" || fallbackResult._tag === "Initial"))),
+    refresh: () => {
+      refreshLiveAtom();
+      refreshFallbackAtom();
+    },
   };
 }
 

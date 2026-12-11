@@ -687,6 +687,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "provider.switch":
       return command.threadId;
     case "delegated_task.request":
+    case "delegated_task.review.request":
     case "delegated_task.remote.request":
     case "delegated_task.remote.complete":
     case "delegated_task.remote.stop":
@@ -767,7 +768,7 @@ function delegatedTasksStopEffect(command: {
 
 const WORKSPACE_PREPARATION_INPUT = "Preparing workspace";
 const RUNTIME_REQUEST_DELIVERY_FAILED_MESSAGE =
-  "T3 Code could not confirm that your answer reached the agent. If the run stays stuck, stop it and try again.";
+  "AlphaCode could not confirm that your answer reached the agent. If the run stays stuck, stop it and try again.";
 
 function withoutPreparationResult(
   item: Extract<OrchestrationV2TurnItem, { readonly type: "command_execution" }>,
@@ -9467,6 +9468,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command: Extract<OrchestrationV2Command, { readonly type: "delegated_task.request" }>,
       events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
       effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+      review?: { readonly projectId: ProjectId; readonly worktreePath: string },
     ) {
       const parentProjection = yield* projectionStore
         .getRunProviderRecords(command.parentThreadId, command.parentRunId, command.parentNodeId)
@@ -9478,7 +9480,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const parentRun = parentProjection.runs.find(
         (candidate) => candidate.id === command.parentRunId,
       );
-      if (parentRun === undefined || !isActiveRun(parentRun)) {
+      if (
+        review !== undefined &&
+        (parentRun?.status !== "completed" ||
+          parentRun.rootNodeId !== command.parentNodeId ||
+          parentProjection.thread.projectId !== review.projectId ||
+          parentProjection.thread.worktreePath !== review.worktreePath ||
+          parentProjection.thread.archivedAt !== null ||
+          parentProjection.thread.deletedAt !== null)
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: "delegated_task.review.request",
+          cause: "Review requires the completed worker run in its original checkout.",
+        });
+      }
+      if (parentRun === undefined || (review === undefined && !isActiveRun(parentRun))) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
@@ -9571,6 +9588,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         model: command.modelSelection.model,
         modelSelection: command.modelSelection,
         ...(command.completionWake === undefined ? {} : { completionWake: command.completionWake }),
+        ...(review === undefined
+          ? {}
+          : { completionDelivery: { state: "disposed", observedByRunId: null } }),
         status: "running",
         result: null,
         startedAt: now,
@@ -15399,6 +15419,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         break;
       case "delegated_task.request":
         yield* dispatchDelegatedTaskRequest(command, events, effects);
+        break;
+      case "delegated_task.review.request":
+        yield* dispatchDelegatedTaskRequest(
+          {
+            ...command,
+            type: "delegated_task.request",
+            createdBy: "system",
+            creationSource: "server",
+            runtimeMode: "approval-required",
+            interactionMode: "plan",
+          },
+          events,
+          effects,
+          command,
+        );
         break;
       case "delegated_task.remote.request":
         yield* dispatchRemoteDelegatedTaskRequest(command, events);

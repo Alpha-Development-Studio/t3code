@@ -64,6 +64,32 @@ function withDirectoryListing(listing: readonly ProjectEntry[]): Disposable {
 }
 
 describe("FileBrowserPanel", () => {
+  it("offers existing Cortex documents in the file browser", async () => {
+    using _listing = withDirectoryListing([
+      ...entries,
+      { path: ".cortex", kind: "directory" },
+      { path: ".cortex/plan.md", kind: "file" },
+      { path: ".cortex/changelog.md", kind: "file" },
+    ]);
+    using load = vi.spyOn(directory, "load");
+    const onOpenFile = vi.fn();
+    await using _screen = await render(
+      <FileBrowserPanel
+        environmentId={EnvironmentId.make("env-files")}
+        cwd="/repo"
+        projectName="repo"
+        selectedPath={null}
+        selectedPathRevealId={0}
+        onOpenFile={onOpenFile}
+        workspaceMutationId={null}
+      />,
+    );
+    await vi.waitFor(() => expect(load).toHaveBeenCalledWith(".cortex"));
+    await userEvent.click(page.getByRole("button", { name: ".cortex/plan.md" }));
+    expect(onOpenFile).toHaveBeenCalledWith(".cortex/plan.md");
+    await expect.element(page.getByRole("button", { name: ".cortex/changelog.md" })).toBeVisible();
+  });
+
   it("copies with the pointer and returns to the row after keyboard dismissal", async () => {
     await using _screen = await render(
       <FileBrowserPanel

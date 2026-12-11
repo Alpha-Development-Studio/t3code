@@ -5,6 +5,7 @@ import {
   type BootErrorEnvironment,
   buildErrorReport,
   resolveTriageCommand,
+  showBootError,
   updateActionFor,
 } from "./bootError";
 
@@ -16,6 +17,33 @@ const notOnPath = (launcherPath: string | null): DesktopCliCommandState => ({
   installedPath: null,
   onPath: false,
   launcherPath,
+});
+
+it("retries an entry-module fetch once before surfacing a persistent boot error", () => {
+  const reload = vi.fn();
+  const storage = new Map<string, string>();
+  const findBootShell = vi.fn(() => null);
+  using _console = vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.stubGlobal("window", {
+    sessionStorage: {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => storage.set(k, v),
+    },
+    location: { reload },
+  });
+  vi.stubGlobal("document", { getElementById: findBootShell });
+  vi.stubGlobal("navigator", { onLine: true });
+  try {
+    const failure = new TypeError("Failed to fetch dynamically imported module: /src/main.tsx");
+    showBootError(failure);
+    expect(reload).toHaveBeenCalledOnce();
+    expect(findBootShell).not.toHaveBeenCalled();
+    showBootError(failure);
+    expect(reload).toHaveBeenCalledOnce();
+    expect(findBootShell).toHaveBeenCalledWith("boot-shell");
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
 
 describe("resolveTriageCommand", () => {

@@ -6,6 +6,14 @@ const persisted = vi.hoisted(() => ({ title: "" }));
 const openMenu = vi.hoisted(() => vi.fn());
 const cortex = vi.hoisted(() => ({ attempts: [] as CortexExecutionAttemptSummary[] }));
 vi.mock(import("../files/projectFilesQueryState"), () => ({
+  useProjectCortexDecisionsQuery: () => ({
+    decisions: [],
+    attention: 0,
+    policy: { autoApproveRisk: "none", commandAllowlist: [] },
+    error: null,
+    isPending: false,
+    refresh: () => {},
+  }),
   useProjectCortexExecutionsQuery: () => ({
     attempts: cortex.attempts,
     error: null,
@@ -71,7 +79,7 @@ it("links attempts awaiting approval into the plan preview", async () => {
 
   try {
     await using screen = await render(header("New thread"));
-    const badge = screen.getByRole("button", { name: "1 Cortex approval" });
+    const badge = screen.getByRole("button", { name: "1 Cortex decision" });
     await expect.element(badge).toBeVisible();
     await badge.click();
 

@@ -10,9 +10,14 @@ import {
 } from "@react-navigation/native";
 import { useGT, useMessages } from "gt-react-native";
 import { type ComponentProps, type ReactNode, useId, useState } from "react";
-import { Platform, View } from "react-native";
+import { Platform, Pressable, ScrollView, View } from "react-native";
 import Svg, { Defs, LinearGradient, Rect, Stop } from "react-native-svg";
-import { EnvironmentId, type ProjectReadFileResult, ThreadId } from "@t3tools/contracts";
+import {
+  cortexDependencyEligibleTaskKeys,
+  EnvironmentId,
+  type ProjectReadFileResult,
+  ThreadId,
+} from "@t3tools/contracts";
 import { videoMimeType } from "@t3tools/shared/video";
 import {
   isWorkspaceBrowserPreviewPath,
@@ -22,6 +27,7 @@ import {
 import { mediaFileReference } from "@t3tools/client-runtime/media-reference";
 
 import { ScreenContent } from "../../components/ui/ScreenContent";
+import { AppText } from "../../components/ui/AppText";
 import { filePreviewDelimiter, parseDelimitedPreview } from "@t3tools/shared/delimitedPreview";
 import { DelimitedFilePreview } from "./DelimitedFilePreview";
 import { AudioFilePreview } from "./AudioFilePreview";
@@ -407,6 +413,7 @@ function useThreadFilesWorkspace(params: {
     cwd: routeCwd ?? selectedThreadCwd ?? project?.workspaceRoot ?? null,
     environmentId,
     projectName: routeProjectName ?? project?.title ?? "Files",
+    projectId: selectedThreadProject?.id ?? null,
     relativePath: normalizeRoutePath(params.path),
     selectedThread,
     threadId,
@@ -641,7 +648,7 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
   const { appearance, setCodeWordBreak } = useAppearancePreferences();
   const params = props.route.params;
   const targetLine = normalizeRouteLine(firstRouteParam(params.line));
-  const { cwd, environmentId, projectName, relativePath, selectedThread, threadId } =
+  const { cwd, environmentId, projectId, projectName, relativePath, selectedThread, threadId } =
     useThreadFilesWorkspace(props.route.params);
   const messages = useMessages();
   const fileAccessSession = useEnvironmentQuery(
@@ -678,6 +685,7 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
     readonly mode: FileViewMode;
   } | null>(null);
   const [textSelectionPath, setTextSelectionPath] = useState<string | null>(null);
+  const [planPreviewOpen, setPlanPreviewOpen] = useState(false);
   const [previewRevision, setPreviewRevision] = useState(0);
   const previewKey = JSON.stringify([environmentId, cwd, relativePath, previewRevision]);
   const [fullScreenPreview, setFullScreenPreview] = useState<FilePreviewSource | null>(null);
@@ -777,6 +785,38 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
       : null,
   );
   const fileData = fileQuery.data as ProjectReadFileResult | null;
+  const showCortexStatus =
+    relativePath === ".cortex/plan.md" &&
+    canReadFiles &&
+    environmentId !== null &&
+    projectId !== null;
+  const cortexAutopilotQuery = useEnvironmentQuery(
+    showCortexStatus
+      ? projectEnvironment.listCortexAutopilots({
+          environmentId,
+          input: { projectId },
+        })
+      : null,
+  );
+  const cortexExecutionsQuery = useEnvironmentQuery(
+    showCortexStatus
+      ? projectEnvironment.listCortexExecutions({
+          environmentId,
+          input: { projectId },
+        })
+      : null,
+  );
+  const latestAutopilot = cortexAutopilotQuery.data?.runs[0] ?? null;
+  const crossReviews = (cortexExecutionsQuery.data?.attempts ?? [])
+    .flatMap((attempt) =>
+      attempt.verification?.crossReview
+        ? [{ taskKey: attempt.taskKey, review: attempt.verification.crossReview }]
+        : [],
+    )
+    .slice(0, 5);
+  const dependencyEligibleTaskKeys = fileData?.cortexPlan
+    ? cortexDependencyEligibleTaskKeys(fileData.cortexPlan)
+    : undefined;
   // iOS only: Android lays out a whole-file selectable TextView on the UI thread, which stalls.
   const canSelectText =
     Platform.OS === "ios" && resolvedActiveMode === "source" && fileData?.contents != null;
@@ -1072,6 +1112,171 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
         actions={fileMenuActions}
       />
       <ScreenContent>
+        {relativePath === ".cortex/plan.md" && fileData && !fileData.cortexPlan ? (
+          <FilePreviewNotice>
+            {gt(
+              "Plan preview is unavailable. The server may be older or the file may be too large.",
+            )}
+          </FilePreviewNotice>
+        ) : null}
+        {relativePath === ".cortex/plan.md" && fileData?.cortexPlan ? (
+          <View className="border-b border-input-border px-4 py-2">
+            <Pressable
+              accessibilityRole="button"
+              accessibilityState={{ expanded: planPreviewOpen }}
+              onPress={() => setPlanPreviewOpen(!planPreviewOpen)}
+            >
+              <AppText className="py-2 text-sm font-t3-bold">
+                {gt("Cortex plan preview: {open} open, {completed} completed", {
+                  open: fileData.cortexPlan.tasks.length,
+                  completed: fileData.cortexPlan.completed.length,
+                })}
+              </AppText>
+            </Pressable>
+            {planPreviewOpen ? (
+              <ScrollView style={{ maxHeight: 220 }}>
+                <AppText className="text-xs">
+                  {gt("This preview does not run tasks or verification commands.")}
+                </AppText>
+                <AppText className="text-xs">
+                  {gt(
+                    "Dependency eligibility reflects checked tasks in this plan only; it does not establish readiness to execute.",
+                  )}
+                </AppText>
+                <AppText className="text-xs">
+                  {gt(
+                    "Execution is not available from this preview. Provider routing and approval requirements have not been assessed.",
+                  )}
+                </AppText>
+                <AppText className="text-xs">
+                  {gt(
+                    "Verification requirements come from the plan; their availability has not been checked.",
+                  )}
+                </AppText>
+                {showCortexStatus ? (
+                  <View className="mt-2 rounded border border-input-border p-2">
+                    <AppText className="text-xs font-t3-bold">{gt("Autopilot status")}</AppText>
+                    {cortexAutopilotQuery.isPending ? (
+                      <AppText className="text-xs">{gt("Loading autopilot status...")}</AppText>
+                    ) : cortexAutopilotQuery.error ? (
+                      <AppText className="text-xs">{cortexAutopilotQuery.error}</AppText>
+                    ) : latestAutopilot ? (
+                      <>
+                        <AppText className="text-xs">
+                          {gt("Run status: {status}", {
+                            status: latestAutopilot.status.replaceAll("_", " "),
+                          })}
+                        </AppText>
+                        <AppText className="text-xs">
+                          {gt("Auto-approve risk")}:{" "}
+                          {
+                            {
+                              inherit: gt("Project policy"),
+                              none: gt("Allowlist only"),
+                              low: gt("Low risk"),
+                              medium: gt("Low and medium risk"),
+                            }[latestAutopilot.autoApproveRisk ?? "inherit"]
+                          }
+                        </AppText>
+                        {latestAutopilot.tasks.slice(0, 10).map((task) => (
+                          <AppText key={task.taskKey} className="text-xs">
+                            {task.taskKey}: {task.title} · {task.status.replaceAll("_", " ")}
+                          </AppText>
+                        ))}
+                      </>
+                    ) : (
+                      <AppText className="text-xs">{gt("No autopilot runs yet.")}</AppText>
+                    )}
+                    {cortexExecutionsQuery.error ? (
+                      <AppText className="text-xs">{cortexExecutionsQuery.error}</AppText>
+                    ) : null}
+                    {crossReviews.map(({ taskKey, review }) => (
+                      <AppText key={`${taskKey}:${review.reviewedAt}`} className="text-xs">
+                        {gt("Cross-review for {task}: {status}", {
+                          task: taskKey,
+                          status: review.status.replaceAll("_", " "),
+                        })}
+                        {review.reviewer
+                          ? ` · ${review.reviewer.providerName} · ${review.reviewer.model}`
+                          : ""}
+                        {` · ${review.summary}`}
+                      </AppText>
+                    ))}
+                  </View>
+                ) : null}
+                {fileData.cortexPlan.validationError ? (
+                  <AppText className="text-xs">{fileData.cortexPlan.validationError}</AppText>
+                ) : null}
+                {fileData.cortexPlan.warnings.map((warning) => (
+                  <AppText key={warning} className="text-xs">
+                    {warning}
+                  </AppText>
+                ))}
+                {!fileData.cortexPlan.validationError ? (
+                  dependencyEligibleTaskKeys ? (
+                    <AppText className="text-xs">
+                      {gt("Dependency-eligible tasks (priority order)")}:{" "}
+                      {dependencyEligibleTaskKeys.length > 0
+                        ? dependencyEligibleTaskKeys.join(", ")
+                        : gt("None")}
+                    </AppText>
+                  ) : (
+                    <AppText className="text-xs">
+                      {gt("Dependency eligibility is unavailable. The server may need an update.")}
+                    </AppText>
+                  )
+                ) : null}
+                {fileData.cortexPlan.tasks.map((task) => (
+                  <View key={task.key} className="py-1">
+                    <AppText className="text-xs font-t3-bold">
+                      {task.key}: {task.title}
+                    </AppText>
+                    {task.dependsOn.length ? (
+                      <AppText className="text-xs">
+                        {gt("Dependencies")}: {task.dependsOn.join(", ")}
+                      </AppText>
+                    ) : null}
+                    <AppText className="text-xs">
+                      {gt("Impact")}: {task.impact}
+                    </AppText>
+                    <AppText className="text-xs">
+                      {gt("Type")}: {task.taskType}
+                    </AppText>
+                    <AppText className="text-xs">
+                      {gt("Task")}: {task.prompt}
+                    </AppText>
+                    {task.verificationStatus === "not-configured" ? (
+                      <AppText className="text-xs">
+                        {gt("No verification configured. This task will need review.")}
+                      </AppText>
+                    ) : task.verificationStatus === "not-run" ? (
+                      <AppText className="text-xs">
+                        {gt("Verification is configured but has not run.")}
+                      </AppText>
+                    ) : null}
+                    {task.verification.map((command) => (
+                      <AppText key={command} className="text-xs">
+                        {gt("Verify")}: {command}
+                      </AppText>
+                    ))}
+                    {task.selfCheck ? (
+                      <AppText className="text-xs">{gt("Self-check required")}</AppText>
+                    ) : null}
+                    {task.requireChanges ? (
+                      <AppText className="text-xs">{gt("File changes required")}</AppText>
+                    ) : null}
+                    {task.crossReview ? (
+                      <AppText className="text-xs">{gt("Cross-review requested")}</AppText>
+                    ) : null}
+                    {task.taskType === "research" ? (
+                      <AppText className="text-xs">{gt("Research citations required")}</AppText>
+                    ) : null}
+                  </View>
+                ))}
+              </ScrollView>
+            ) : null}
+          </View>
+        ) : null}
         <FileContent
           key={previewKey}
           activeMode={resolvedActiveMode}

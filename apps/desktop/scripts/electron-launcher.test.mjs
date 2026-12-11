@@ -103,15 +103,19 @@ describe("electron development launcher", () => {
     assert.notInclude(script, "node_modules/electron");
   });
 
-  it("restores execute permissions on an unchanged launcher", () => {
+  it("restores launcher permissions even when the script is unchanged", () => {
     const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-launcher-"));
     const launcherPath = NodePath.join(directory, "launcher");
     try {
       writeDevelopmentLauncherScript(launcherPath, "/runtime/Electron");
-      NodeFS.chmodSync(launcherPath, 0o644);
+      // Ask the filesystem what 0755 looks like here; Windows does not expose POSIX execute bits.
+      NodeFS.chmodSync(launcherPath, 0o755);
+      const launcherMode = NodeFS.statSync(launcherPath).mode & 0o777;
+      NodeFS.chmodSync(launcherPath, 0o444);
+      assert.notEqual(NodeFS.statSync(launcherPath).mode & 0o777, launcherMode);
 
       assert.isFalse(writeDevelopmentLauncherScript(launcherPath, "/runtime/Electron"));
-      assert.equal(NodeFS.statSync(launcherPath).mode & 0o777, 0o755);
+      assert.equal(NodeFS.statSync(launcherPath).mode & 0o777, launcherMode);
     } finally {
       NodeFS.rmSync(directory, { recursive: true, force: true });
     }

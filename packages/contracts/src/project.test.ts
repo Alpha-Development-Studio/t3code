@@ -19,6 +19,7 @@ import {
   ProjectCortexExecutionError,
   ProjectCortexExecutionsInput,
   ProjectCortexExecutionsResult,
+  ProjectCortexStartAutopilotInput,
   ProjectCortexStartExecutionInput,
   ProjectCortexStartExecutionResult,
   ProjectReadFileError,
@@ -61,6 +62,22 @@ describe("Cortex plan preview compatibility", () => {
 });
 
 describe("Cortex execution RPC", () => {
+  it("accepts inherited or bounded approval tiers and rejects unsafe overrides on the wire", () => {
+    const decode = Schema.decodeUnknownSync(ProjectCortexStartAutopilotInput);
+    const input = {
+      projectId: "project:cortex",
+      modelSelection: { instanceId: "worker", model: "local" },
+      runtimeMode: "approval-required",
+    };
+    expect(decode(input).autoApproveRisk).toBeUndefined();
+    for (const tier of [null, "none", "low", "medium"]) {
+      expect(decode({ ...input, autoApproveRisk: tier }).autoApproveRisk).toEqual(tier);
+    }
+    for (const tier of ["high", "destructive"]) {
+      expect(() => decode({ ...input, autoApproveRisk: tier })).toThrow();
+    }
+  });
+
   it("round-trips project-scoped execution summaries", () => {
     const roundTrip = <S extends Schema.Codec<unknown, unknown>>(schema: S, value: S["Type"]) =>
       Schema.decodeUnknownSync(schema)(Schema.encodeSync(schema)(value));
@@ -98,6 +115,17 @@ describe("Cortex execution RPC", () => {
       },
     };
     expect(roundTrip(CortexExecutionAttemptSummary, ended)).toEqual(ended);
+    const landingFailed = {
+      ...attempt,
+      status: "verified" as const,
+      landingFailure: {
+        code: "project_head_changed" as const,
+        message: "The project HEAD moved after this attempt was verified.",
+        failedAt: "2026-01-01T00:05:00.000Z",
+        recovery: "restart_attempt" as const,
+      },
+    };
+    expect(roundTrip(CortexExecutionAttemptSummary, landingFailed)).toEqual(landingFailed);
     expect(roundTrip(ProjectCortexExecutionsInput, { projectId }).projectId).toBe(projectId);
     expect(
       roundTrip(ProjectCortexApproveExecutionInput, { projectId, attemptId: "attempt-1" }),

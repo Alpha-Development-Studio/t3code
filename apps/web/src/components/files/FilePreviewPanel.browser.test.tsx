@@ -1,18 +1,20 @@
 import { DEFAULT_THEMES, preloadHighlighter } from "@pierre/diffs";
 import {
+  type CortexAutopilotSummary,
   type CortexExecutionAttemptSummary,
   EnvironmentId,
   ProjectId,
   ThreadId,
   type ProjectReadFileResult,
 } from "@t3tools/contracts";
-import { AsyncResult } from "effect/reactivity";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { StrictMode, type ReactNode } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 import { act, fakeTimers, render } from "../../../test/render";
 import appCss from "~/index.css?inline";
 import { isMacPlatform } from "~/lib/utils";
+import { projectEnvironment } from "~/state/projects";
 import {
   createWorkspaceFocusController,
   startWorkspaceFocus,
@@ -24,12 +26,19 @@ const state = vi.hoisted(() => ({
   file: null as ProjectReadFileResult | null,
   optimistic: null as ProjectReadFileResult | null,
   cortexExecutions: [] as CortexExecutionAttemptSummary[],
+  cortexAutopilots: [] as CortexAutopilotSummary[],
   writeFile: vi.fn(),
   cortexRefresh: vi.fn(),
   openInEditor: vi.fn(),
   approveExecution: vi.fn(),
+  createExecution: vi.fn(),
+  reviewExecution: vi.fn(),
   launchThread: vi.fn(),
   startExecution: vi.fn(),
+  startAutopilot: vi.fn(),
+  pauseAutopilot: vi.fn(),
+  resumeAutopilot: vi.fn(),
+  stopAutopilot: vi.fn(),
   cancelExecution: vi.fn(),
   assetUrl: { _tag: "Loading" } as import("~/assets/assetUrls").AssetUrlState,
   mintUrl: vi.fn<() => Promise<string | null>>(),
@@ -87,13 +96,25 @@ vi.mock(import("~/state/use-atom-command"), async (original) => ({
       ? state.approveExecution
       : command.label === "environment-data:projects:cancel-cortex-execution"
         ? state.cancelExecution
-        : command.label === "environment-data:projects:start-cortex-execution"
-          ? state.startExecution
-          : command.label === "environment-data:projects:launch-cortex-attempt-thread"
-            ? state.launchThread
-            : command.label === "environment-data:shell:open-in-editor"
-              ? state.openInEditor
-              : state.writeFile) as never,
+        : command.label === "environment-data:projects:start-cortex-autopilot"
+          ? state.startAutopilot
+          : command.label === "environment-data:projects:pause-cortex-autopilot"
+            ? state.pauseAutopilot
+            : command.label === "environment-data:projects:resume-cortex-autopilot"
+              ? state.resumeAutopilot
+              : command.label === "environment-data:projects:stop-cortex-autopilot"
+                ? state.stopAutopilot
+                : command.label === "environment-data:projects:start-cortex-execution"
+                  ? state.startExecution
+                  : command.label === "environment-data:projects:create-cortex-execution"
+                    ? state.createExecution
+                    : command.label === "environment-data:projects:review-cortex-attempt"
+                      ? state.reviewExecution
+                      : command.label === "environment-data:projects:launch-cortex-attempt-thread"
+                        ? state.launchThread
+                        : command.label === "environment-data:shell:open-in-editor"
+                          ? state.openInEditor
+                          : state.writeFile) as never,
 }));
 vi.mock(import("~/state/server"), async (original) => {
   const actual = await original();
@@ -112,6 +133,7 @@ vi.mock(import("~/remoteOpen"), async (original) => ({
 vi.mock(import("~/hooks/useTheme"), async (original) => ({
   ...(await original()),
   useTheme: () => ({ resolvedTheme: "dark" }) as never,
+  useRenderedAppearance: () => "dark" as const,
 }));
 vi.mock(import("~/hooks/useWorkspaceMutationRefresh"), () => ({
   useWorkspaceMutationRefresh: vi.fn(),
@@ -218,6 +240,12 @@ vi.mock(import("./projectFilesQueryState"), async (original) => ({
     isPending: false,
     refresh: state.cortexRefresh,
   }),
+  useProjectCortexAutopilotsQuery: () => ({
+    runs: state.cortexAutopilots,
+    error: null,
+    isPending: false,
+    refresh: vi.fn(),
+  }),
   confirmProjectFileQueryData: () => true,
 }));
 
@@ -233,6 +261,7 @@ function setup() {
   state.file = null;
   state.optimistic = null;
   state.cortexExecutions = [];
+  state.cortexAutopilots = [];
   scopes.orchestration = true;
   state.assetUrl = { _tag: "Loading" };
   state.openedBrowserUrls = [];
@@ -247,7 +276,13 @@ function setup() {
   state.launchThread
     .mockReset()
     .mockResolvedValue(AsyncResult.success({ threadId: ThreadId.make("launched-thread") }));
+  state.createExecution.mockReset().mockResolvedValue(AsyncResult.success({}));
+  state.reviewExecution.mockReset();
   state.startExecution.mockReset().mockResolvedValue(AsyncResult.success({}));
+  state.startAutopilot.mockReset().mockResolvedValue(AsyncResult.success({}));
+  state.pauseAutopilot.mockReset().mockResolvedValue(AsyncResult.success({}));
+  state.resumeAutopilot.mockReset().mockResolvedValue(AsyncResult.success({}));
+  state.stopAutopilot.mockReset().mockResolvedValue(AsyncResult.success({}));
   return {
     [Symbol.dispose]() {
       for (const [index, key] of keys.entries()) {
@@ -480,6 +515,28 @@ describe("rendered Markdown task saves", () => {
 });
 
 describe("Cortex plan execution", () => {
+  it("keeps decision cards available when the plan preview is unavailable", async () => {
+    using _settings = setup();
+    const projectId = ProjectId.make("project:cortex");
+    state.file = {
+      relativePath: ".cortex/plan.md",
+      contents: "# Cortex plan\n",
+      byteLength: 14,
+      truncated: false,
+    };
+
+    await using screen = await render(filePreview(".cortex/plan.md", null, projectId));
+
+    await expect.element(screen.getByText("Decision cards")).toBeVisible();
+    await expect
+      .element(
+        screen.getByText(
+          "Plan preview is unavailable. The server may be older or the file may be too large.",
+        ),
+      )
+      .toBeVisible();
+  });
+
   it("shows an awaiting attempt and approves it", async () => {
     using _settings = setup();
     const projectId = ProjectId.make("project:cortex");
@@ -532,6 +589,93 @@ describe("Cortex plan execution", () => {
     expect(state.approveExecution).toHaveBeenCalledWith({
       environmentId,
       input: { projectId, attemptId: "attempt-1" },
+    });
+  });
+
+  it("requests a first attempt for a dependency-eligible task", async () => {
+    using _settings = setup();
+    const projectId = ProjectId.make("project:cortex");
+    state.file = {
+      relativePath: ".cortex/plan.md",
+      contents: "# Cortex plan\n",
+      byteLength: 14,
+      truncated: false,
+      cortexPlan: {
+        tasks: [
+          {
+            key: "P1",
+            title: "Example",
+            prompt: "Example",
+            dependsOn: [],
+            verification: [],
+            taskType: "coding",
+            impact: 3,
+            selfCheck: false,
+            requireChanges: false,
+            crossReview: false,
+          },
+        ],
+        completed: [],
+        warnings: [],
+        validationError: null,
+        dependencyEligibleTaskKeys: ["P1"],
+      },
+    };
+
+    await using screen = await render(filePreview(".cortex/plan.md", null, projectId));
+    await userEvent.click(screen.getByText(/Cortex plan preview/));
+    await userEvent.click(screen.getByRole("button", { name: "Request" }));
+
+    expect(state.createExecution).toHaveBeenCalledWith({
+      environmentId,
+      input: { projectId, taskKey: "P1" },
+    });
+  });
+
+  it("starts autopilot for the plan with the project's default model", async () => {
+    using _settings = setup();
+    using _operate = vi
+      .spyOn(projectEnvironment.startCortexAutopilot, "permissionAtom")
+      .mockReturnValue(Atom.make(true));
+    const projectId = ProjectId.make("project:cortex");
+    state.file = {
+      relativePath: ".cortex/plan.md",
+      contents: "# Cortex plan\n",
+      byteLength: 14,
+      truncated: false,
+      cortexPlan: {
+        tasks: [
+          {
+            key: "P1",
+            title: "Example",
+            prompt: "Example",
+            dependsOn: [],
+            verification: [],
+            taskType: "coding",
+            impact: 3,
+            selfCheck: false,
+            requireChanges: false,
+            crossReview: false,
+          },
+        ],
+        completed: [],
+        warnings: [],
+        validationError: null,
+        dependencyEligibleTaskKeys: ["P1"],
+      },
+    };
+
+    await using screen = await render(filePreview(".cortex/plan.md", null, projectId));
+    await screen.getByRole("combobox", { name: "Auto-approve risk" }).selectOptions("low");
+    await userEvent.click(screen.getByRole("button", { name: "Run eligible tasks" }));
+
+    expect(state.startAutopilot).toHaveBeenCalledWith({
+      environmentId,
+      input: expect.objectContaining({
+        projectId,
+        modelSelection: { instanceId: "test-instance", model: "test-model" },
+        autoApproveRisk: "low",
+      }),
     });
   });
 
@@ -701,6 +845,277 @@ describe("Cortex plan execution", () => {
     await expect.element(screen.getByText("pnpm test", { exact: true })).toBeVisible();
     await expect.element(screen.getByText("Exit code: 1", { exact: true })).toBeVisible();
     await expect.element(screen.getByText("1 failing", { exact: true })).toBeVisible();
+
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(state.createExecution).toHaveBeenCalledWith({
+      environmentId,
+      input: { projectId, taskKey: "P1", retryOfAttemptId: "attempt-1" },
+    });
+  });
+
+  it("lists changed files and shows a file's diff against the attempt baseline", async () => {
+    using _settings = setup();
+    const projectId = ProjectId.make("project:cortex");
+    state.file = {
+      relativePath: ".cortex/plan.md",
+      contents: "# Cortex plan\n",
+      byteLength: 14,
+      truncated: false,
+      cortexPlan: {
+        tasks: [
+          {
+            key: "P1",
+            title: "Example",
+            prompt: "Example",
+            dependsOn: [],
+            verification: ["pnpm test"],
+            taskType: "coding",
+            impact: 3,
+            selfCheck: false,
+            requireChanges: false,
+            crossReview: false,
+          },
+        ],
+        completed: [],
+        warnings: [],
+        validationError: null,
+      },
+    };
+    state.cortexExecutions = [
+      {
+        attemptId: "attempt-1",
+        taskKey: "P1",
+        status: "blocked",
+        threadId: "thread-1",
+        worktreePath: "/workspace/.worktrees/p1",
+        baselineHead: "abc1234def567890",
+        approvalBy: "owner",
+        approvalAt: "2026-01-01T00:00:00.000Z",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:01:00.000Z",
+      },
+    ];
+    state.reviewExecution.mockResolvedValue(
+      AsyncResult.success({
+        cwd: "/workspace/.worktrees/p1",
+        generatedAt: "2026-01-01T00:01:00.000Z",
+        sources: [
+          {
+            id: "working-tree",
+            kind: "working-tree",
+            title: "Uncommitted",
+            baseRef: "HEAD",
+            headRef: null,
+            diff: [
+              "diff --git a/src/a.ts b/src/a.ts",
+              "index 1111111..2222222 100644",
+              "--- a/src/a.ts",
+              "+++ b/src/a.ts",
+              "@@ -1,2 +1,3 @@",
+              " const a = 1;",
+              "+const added = true;",
+              " const b = 2;",
+              "diff --git a/src/new.ts b/src/new.ts",
+              "new file mode 100644",
+              "index 0000000..3333333",
+              "--- /dev/null",
+              "+++ b/src/new.ts",
+              "@@ -0,0 +1 @@",
+              "+const created = true;",
+            ].join("\n"),
+            diffHash: "hash-1",
+            truncated: false,
+            files: [
+              {
+                path: "src/a.ts",
+                previousPath: null,
+                changeType: "change",
+                additions: 1,
+                deletions: 0,
+              },
+              {
+                path: "src/new.ts",
+                previousPath: null,
+                changeType: "new",
+                additions: 1,
+                deletions: 0,
+              },
+            ],
+          },
+        ],
+      }),
+    );
+
+    await using screen = await render(filePreview(".cortex/plan.md", null, projectId));
+    await userEvent.click(screen.getByText(/Cortex plan preview/));
+    await userEvent.click(screen.getByRole("button", { name: "Review changes" }));
+
+    expect(state.reviewExecution).toHaveBeenCalledWith({
+      environmentId,
+      input: { cwd: "/workspace/.worktrees/p1", baseRef: "abc1234def567890" },
+    });
+    await expect.element(screen.getByRole("button", { name: /src\/a\.ts/ })).toBeVisible();
+    await expect.element(screen.getByRole("button", { name: /src\/new\.ts/ })).toBeVisible();
+    await expect.element(screen.getByText("const added = true;", { exact: true })).toBeVisible();
+
+    await userEvent.click(screen.getByRole("button", { name: /src\/new\.ts/ }));
+    await expect.element(screen.getByText("const created = true;", { exact: true })).toBeVisible();
+  });
+
+  it("counts and renders an untracked file once across review sources", async () => {
+    using _settings = setup();
+    const projectId = ProjectId.make("project:cortex");
+    state.file = {
+      relativePath: ".cortex/plan.md",
+      contents: "# Cortex plan\n",
+      byteLength: 14,
+      truncated: false,
+      cortexPlan: {
+        tasks: [
+          {
+            key: "P1",
+            title: "Example",
+            prompt: "Example",
+            dependsOn: [],
+            verification: [],
+            taskType: "coding",
+            impact: 3,
+            selfCheck: false,
+            requireChanges: false,
+            crossReview: false,
+          },
+        ],
+        completed: [],
+        warnings: [],
+        validationError: null,
+      },
+    };
+    state.cortexExecutions = [
+      {
+        attemptId: "attempt-1",
+        taskKey: "P1",
+        status: "blocked",
+        threadId: "thread-1",
+        worktreePath: "/workspace/.worktrees/p1",
+        baselineHead: "abc1234def567890",
+        approvalBy: "owner",
+        approvalAt: "2026-01-01T00:00:00.000Z",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:01:00.000Z",
+      },
+    ];
+    const untrackedDiff = [
+      "diff --git a/src/new.ts b/src/new.ts",
+      "new file mode 100644",
+      "index 0000000..3333333",
+      "--- /dev/null",
+      "+++ b/src/new.ts",
+      "@@ -0,0 +1,2 @@",
+      "+const created = true;",
+      "+const alsoCreated = true;",
+    ].join("\n");
+    const untrackedFile = {
+      path: "src/new.ts",
+      previousPath: null,
+      changeType: "new" as const,
+      additions: 2,
+      deletions: 0,
+    };
+    state.reviewExecution.mockResolvedValue(
+      AsyncResult.success({
+        cwd: "/workspace/.worktrees/p1",
+        generatedAt: "2026-01-01T00:01:00.000Z",
+        sources: [
+          {
+            id: "working-tree",
+            kind: "working-tree",
+            title: "Uncommitted",
+            baseRef: "HEAD",
+            headRef: null,
+            diff: untrackedDiff,
+            diffHash: "hash-working-tree",
+            truncated: false,
+            files: [untrackedFile],
+          },
+          {
+            id: "branch-range",
+            kind: "branch-range",
+            title: "Changes vs baseline",
+            baseRef: "abc1234def567890",
+            headRef: "cortex/p1",
+            diff: untrackedDiff,
+            diffHash: "hash-branch-range",
+            truncated: false,
+            files: [untrackedFile],
+          },
+        ],
+      }),
+    );
+
+    await using screen = await render(filePreview(".cortex/plan.md", null, projectId));
+    await userEvent.click(screen.getByText(/Cortex plan preview/));
+    await userEvent.click(screen.getByRole("button", { name: "Review changes" }));
+
+    const fileButton = screen.getByRole("button", { name: /src\/new\.ts/ });
+    await expect.element(fileButton).toHaveTextContent("src/new.ts+2-0");
+    await userEvent.click(fileButton);
+    // The identical patch is present in both sources, but only branch-range is rendered.
+    await expect.element(screen.getByText("const created = true;", { exact: true })).toBeVisible();
+  });
+
+  it("offers Retry for rejected and interrupted attempts", async () => {
+    using _settings = setup();
+    const projectId = ProjectId.make("project:cortex");
+    state.file = {
+      relativePath: ".cortex/plan.md",
+      contents: "# Cortex plan\n",
+      byteLength: 14,
+      truncated: false,
+      cortexPlan: {
+        tasks: [
+          {
+            key: "P1",
+            title: "Example",
+            prompt: "Example",
+            dependsOn: [],
+            verification: [],
+            taskType: "coding",
+            impact: 3,
+            selfCheck: false,
+            requireChanges: false,
+            crossReview: false,
+          },
+        ],
+        completed: [],
+        warnings: [],
+        validationError: null,
+      },
+    };
+
+    for (const status of ["rejected", "interrupted"] as const) {
+      state.cortexExecutions = [
+        {
+          attemptId: "attempt-1",
+          taskKey: "P1",
+          status,
+          threadId: null,
+          worktreePath: null,
+          approvalBy: "owner",
+          approvalAt: "2026-01-01T00:00:00.000Z",
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:01:00.000Z",
+        },
+      ];
+      await using screen = await render(filePreview(".cortex/plan.md", null, projectId));
+      await userEvent.click(screen.getByText(/Cortex plan preview/));
+      await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    }
+
+    expect(state.createExecution).toHaveBeenCalledTimes(2);
+    expect(state.createExecution).toHaveBeenCalledWith({
+      environmentId,
+      input: { projectId, taskKey: "P1", retryOfAttemptId: "attempt-1" },
+    });
   });
 
   it("links the attempt's thread and reveals its worktree", async () => {
@@ -813,7 +1228,7 @@ describe("Cortex plan execution", () => {
     expect(state.openInEditor).not.toHaveBeenCalled();
   });
 
-  it("polls the attempt list while an attempt is active", async () => {
+  it("does not poll the attempt list; the server pushes updates", async () => {
     using _settings = setup();
     using _timers = fakeTimers();
     const projectId = ProjectId.make("project:cortex");
@@ -860,10 +1275,8 @@ describe("Cortex plan execution", () => {
     await userEvent.click(screen.getByText(/Cortex plan preview/));
 
     expect(state.cortexRefresh).not.toHaveBeenCalled();
-    await act(async () => vi.advanceTimersByTimeAsync(5_000));
-    expect(state.cortexRefresh).toHaveBeenCalledOnce();
-    await act(async () => vi.advanceTimersByTimeAsync(5_000));
-    expect(state.cortexRefresh).toHaveBeenCalledTimes(2);
+    await act(async () => vi.advanceTimersByTimeAsync(25_000));
+    expect(state.cortexRefresh).not.toHaveBeenCalled();
   });
 
   it("starts an approved attempt in a dedicated worktree thread", async () => {

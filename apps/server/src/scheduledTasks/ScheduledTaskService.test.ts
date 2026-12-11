@@ -798,6 +798,35 @@ it.effect("a fresh-session task launches one thread, then starts each later run 
       assert.equal(moved.task.threadMode, "fresh_session");
       const unbound = yield* service.upsert({ ...input, threadMode: "new_thread" });
       assert.equal(unbound.task.threadId, null);
+      const { task: bot } = yield* service.upsert({
+        ...input,
+        id: ScheduledTaskId.make("bot:test"),
+        botTemplate: "qa-engineer",
+        threadMode: "continue",
+        enabled: false,
+        runtimeMode: "approval-required",
+      });
+      assert.isNull(bot.nextRunAt);
+      yield* service.runNow({ id: bot.id });
+      const afterEdit = yield* service.upsert({
+        ...input,
+        id: bot.id,
+        enabled: false,
+        title: "Release QA",
+      });
+      assert.equal(afterEdit.task.threadId, launched);
+      assert.equal(afterEdit.task.botTemplate, "qa-engineer");
+      const saved = (yield* service.list()).tasks.find((row) => row.id === bot.id);
+      assert.equal(saved?.botTemplate, "qa-engineer");
+      assert.equal(saved?.threadMode, "continue");
+      assert.equal(
+        (yield* service
+          .upsert({ ...input, id: bot.id, threadMode: "new_thread" })
+          .pipe(Effect.flip)).message,
+        "Bots must continue in one conversation.",
+      );
+      yield* service.runNow({ id: bot.id });
+      assert.deepEqual((yield* Ref.get(sends)).at(-1), { threadId: launched });
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

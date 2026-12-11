@@ -1,17 +1,18 @@
 ---
 import Layout from "../layouts/Layout.astro";
+import { ALPHACODE_BUILD_GUIDE_URL } from "../lib/site";
 ---
 
-<Layout title="Page not found | T3 Code" description="This page does not exist on t3.codes." noindex>
+<Layout title="Page not found | AlphaCode" description="This page does not exist on t3.codes." noindex>
   <section class="not-found container">
     <p class="eyebrow">404</p>
     <h1 class="display">This page does not exist.</h1>
     <p class="not-found-lede">
-      t3.codes is the only official T3 Code website. Download builds from this site, GitHub releases,
-      or the app stores.
+      AlphaCode is a source build. The downloads on t3.codes are releases of the upstream T3 Code project.
     </p>
     <div class="not-found-actions">
       <a class="btn btn-primary btn-lg" href="/download">Download T3 Code</a>
+      <a class="btn btn-ghost btn-lg" href={ALPHACODE_BUILD_GUIDE_URL}>Build AlphaCode from source</a>
       <a class="btn btn-ghost btn-lg" href="/">Home</a>
     </div>
   </section>

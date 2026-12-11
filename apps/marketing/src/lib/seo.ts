@@ -1,7 +1,7 @@
 import { ANDROID_PLAY_STORE_URL, GITHUB_REPOSITORY_URL, IOS_APP_STORE_URL } from "./site";
 
 export const SITE_ORIGIN = "https://t3.codes";
-export const SITE_NAME = "T3 Code";
+export const SITE_NAME = "AlphaCode";
 export const SITE_TAGLINE = "The open-source control plane for coding agents";
 
 // The canonical set of official properties. Search engines and AI answer engines read `sameAs`
@@ -35,7 +35,6 @@ export const websiteJsonLd = (): JsonLd => ({
   "@id": WEBSITE_ID,
   name: SITE_NAME,
   url: SITE_ORIGIN,
-  publisher: { "@id": ORGANIZATION_ID },
 });
 
 export const softwareJsonLd = (description: string): JsonLd => ({
@@ -44,14 +43,18 @@ export const softwareJsonLd = (description: string): JsonLd => ({
   name: SITE_NAME,
   description,
   url: SITE_ORIGIN,
-  downloadUrl: absoluteUrl("/download"),
   applicationCategory: "DeveloperApplication",
   operatingSystem: "macOS, Windows, Linux, iOS, Android",
   license: "https://opensource.org/license/mit",
   isAccessibleForFree: true,
   offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
-  publisher: { "@id": ORGANIZATION_ID },
-  sameAs: [...OFFICIAL_PROFILES],
+  isBasedOn: {
+    "@type": "SoftwareApplication",
+    name: "T3 Code",
+    downloadUrl: absoluteUrl("/download"),
+    publisher: { "@id": ORGANIZATION_ID },
+    sameAs: [...OFFICIAL_PROFILES],
+  },
 });
 
 export const breadcrumbJsonLd = (items: ReadonlyArray<{ name: string; path: string }>): JsonLd => ({

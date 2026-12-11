@@ -1,4 +1,5 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import {
@@ -337,6 +338,64 @@ describe("AcpRegistrySupport", () => {
     ),
   );
 
+  it.effect("finds Devin Desktop's bundled CLI without PATH or a registry request", () =>
+    Effect.gen(function* () {
+      const root = "C:\\User Data\\Local";
+      const bundled = `${root}\\Programs\\Devin\\resources\\app\\extensions\\windsurf\\devin\\bin\\devin.exe`;
+      const nonAgents = [
+        `${root}\\Programs\\Devin\\Devin.exe`,
+        "C:\\Downloads\\DevinUserSetup-x64-3.14.30825.exe",
+      ];
+      const resolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
+        cacheDir: "/cache",
+        toolsDir: "/tools",
+        registryUrl,
+      }).pipe(
+        Effect.provideService(HostProcess.Platform, "win32"),
+        Effect.provide(NodePath.layerWin32),
+        Effect.provideService(SpawnExecutableResolution, (name, _platform, env) =>
+          name === "devin" && env.PATH === "C:\\bin"
+            ? "C:\\bin\\devin.exe"
+            : name === bundled || nonAgents.includes(name)
+              ? name
+              : undefined,
+        ),
+      );
+      const env = { LOCALAPPDATA: root, PATH: "" };
+      const args = ["acp", "--agent-type", "review"];
+      const config = settings({ source: "local", commandPath: "devin", commandArgs: args });
+      expect(yield* resolver.inspect(config, env)).toMatchObject({ status: "ready" });
+      expect((yield* resolver.resolve(config, "/work", env)).spawn).toMatchObject({
+        command: bundled,
+        args,
+        shell: false,
+        cwd: "/work",
+      });
+      expect(
+        yield* resolver.inspect({ ...config, commandPath: "C:\\missing\\devin.exe" }, env),
+      ).toMatchObject({ status: "missing_runner" });
+      expect(
+        (yield* resolver.resolve(config, "/work", { ...env, PATH: "C:\\bin" })).spawn.command,
+      ).toBe("C:\\bin\\devin.exe");
+      const preset = { ...config, preferDevinDesktopCli: true };
+      expect(
+        (yield* resolver.resolve(preset, "/work", { ...env, PATH: "C:\\bin" })).spawn.command,
+      ).toBe(bundled);
+      expect((yield* resolver.resolve(preset, "/work", { PATH: "C:\\bin" })).spawn.command).toBe(
+        "C:\\bin\\devin.exe",
+      );
+      for (const commandPath of nonAgents) {
+        const failure = yield* resolver
+          .resolve({ ...config, commandPath }, "/work", env)
+          .pipe(Effect.flip);
+        expect(failure).toMatchObject({
+          reason: "runner_unavailable",
+          detail: expect.stringContaining("not the desktop app or installer"),
+        });
+      }
+    }).pipe(Effect.provide(layerResolver(() => Effect.die("unexpected registry request")))),
+  );
+
   it.effect("resolves the local Command Code configurations the HTTP selector matches", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -424,6 +483,7 @@ describe("AcpRegistrySupport", () => {
       }
     }).pipe(
       Effect.scoped,
+      Effect.provideService(HostProcess.Platform, HostProcess.Platform.defaultValue()),
       Effect.provide(layerResolver(() => Effect.die("unexpected registry request"))),
     ),
   );

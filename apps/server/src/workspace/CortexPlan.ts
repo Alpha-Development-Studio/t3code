@@ -1,11 +1,51 @@
-import type { CortexPlanPreview, CortexPlanTask } from "@t3tools/contracts";
+import type {
+  CortexExecutionTaskSnapshot,
+  CortexPlanPreview,
+  CortexPlanTask,
+} from "@t3tools/contracts";
 import { evaluateCortexVerification } from "./CortexVerification.ts";
+
+export function cortexPlanTaskMatchesSnapshot(
+  task: CortexPlanTask,
+  snapshot: CortexExecutionTaskSnapshot,
+): boolean {
+  return (
+    task.key === snapshot.key &&
+    task.title === snapshot.title &&
+    task.prompt === snapshot.prompt &&
+    task.taskType === snapshot.taskType &&
+    task.impact === snapshot.impact &&
+    task.selfCheck === snapshot.selfCheck &&
+    task.requireChanges === snapshot.requireChanges &&
+    task.crossReview === snapshot.crossReview &&
+    task.dependsOn.length === snapshot.dependsOn.length &&
+    task.dependsOn.every((dependency, index) => dependency === snapshot.dependsOn[index]) &&
+    task.verification.length === snapshot.verification.length &&
+    task.verification.every((command, index) => command === snapshot.verification[index])
+  );
+}
 
 type MutableTask = {
   -readonly [K in keyof CortexPlanTask]: CortexPlanTask[K] extends ReadonlyArray<infer T>
     ? T[]
     : CortexPlanTask[K];
 };
+
+/** Marks only the named open task, preserving every other line and the trailing newline. */
+export function markCortexPlanTaskComplete(text: string, key: string): string {
+  return text
+    .split("\n")
+    .map((line) => {
+      const trimmed = line.trimStart();
+      if (!trimmed.startsWith("- [ ]")) return line;
+      const after = trimmed.slice(5).trimStart();
+      const candidate = after.split(/\s/, 1)[0] ?? "";
+      if (candidate !== key) return line;
+      const marker = line.indexOf("- [ ]");
+      return marker < 0 ? line : `${line.slice(0, marker)}- [x]${line.slice(marker + 5)}`;
+    })
+    .join("\n");
+}
 
 export function previewCortexPlan(text: string): CortexPlanPreview {
   const tasks: MutableTask[] = [];

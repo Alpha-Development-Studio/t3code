@@ -49,6 +49,11 @@ const PROJECT = {
 const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
   const metadataRequests: string[][] = [];
   const cancelRequests: Array<{ projectId: ProjectId; attemptId: string }> = [];
+  const retryRequests: Array<{
+    projectId: ProjectId;
+    taskKey: string;
+    retryOfAttemptId?: string;
+  }> = [];
   const startRequests: Array<{
     projectId: ProjectId;
     attemptId: string;
@@ -132,6 +137,27 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
                 },
               };
             }),
+          [WS_METHODS.projectsCortexCreateExecution]: (input: {
+            projectId: ProjectId;
+            taskKey: string;
+            retryOfAttemptId?: string;
+          }) =>
+            Effect.sync(() => {
+              retryRequests.push(input);
+              return {
+                attempt: {
+                  attemptId: "retry-1",
+                  taskKey: input.taskKey,
+                  status: "awaiting_approval" as const,
+                  threadId: null,
+                  worktreePath: null,
+                  approvalBy: null,
+                  approvalAt: null,
+                  createdAt: "2026-01-01T00:00:00.000Z",
+                  updatedAt: "2026-01-01T00:00:00.000Z",
+                },
+              };
+            }),
           [WS_METHODS.filesystemGetMetadata]: (input: { paths: string[] }) =>
             Effect.sync(() => {
               metadataRequests.push(input.paths);
@@ -198,6 +224,7 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
     commands,
     metadataRequests,
     cancelRequests,
+    retryRequests,
     startRequests,
     readResponse,
   };
@@ -440,6 +467,27 @@ describe("startCortexExecution", () => {
       expect(result).toMatchObject({
         _tag: "Success",
         value: { attempt: { attemptId: "attempt-1", status: "running" } },
+      });
+    }),
+  );
+});
+
+describe("createCortexExecution", () => {
+  it.effect("creates a new attempt from the one being retried", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const result = yield* Effect.promise(() =>
+        h.commands.createCortexExecution.run(h.registry, {
+          environmentId: ENVIRONMENT_ID,
+          input: { projectId: PROJECT_ID, taskKey: "P1", retryOfAttemptId: "attempt-1" },
+        }),
+      );
+      expect(h.retryRequests).toEqual([
+        { projectId: PROJECT_ID, taskKey: "P1", retryOfAttemptId: "attempt-1" },
+      ]);
+      expect(result).toMatchObject({
+        _tag: "Success",
+        value: { attempt: { attemptId: "retry-1", status: "awaiting_approval" } },
       });
     }),
   );

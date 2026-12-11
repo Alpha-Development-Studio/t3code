@@ -22,6 +22,9 @@ export const ACP_REGISTRY_WIZARD_STEPS = [
 ] as const;
 export const LOCAL_ACP_WIZARD_STEPS = [PROVIDER_STEP, IDENTITY_STEP_LABEL] as const;
 
+export const DEVIN_ACP_PROFILES = ["default", "review", "codemap", "summarizer"] as const;
+export type DevinAcpProfile = (typeof DEVIN_ACP_PROFILES)[number];
+
 export interface ProviderIdentityDraft {
   readonly label: string;
   readonly accentColor: string;

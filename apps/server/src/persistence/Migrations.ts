@@ -109,6 +109,13 @@ import Migration0098 from "./Migrations/098_ActiveShellIndexIndexes.ts";
 import Migration0099 from "./Migrations/099_CortexExecutionAttempts.ts";
 import Migration0100 from "./Migrations/100_CortexExecutionEndReason.ts";
 import Migration0101 from "./Migrations/101_CortexExecutionActiveTask.ts";
+import Migration0102 from "./Migrations/102_CortexExecutionLanding.ts";
+import Migration0103 from "./Migrations/103_CortexDecisions.ts";
+import Migration0104 from "./Migrations/104_CortexLandingFailure.ts";
+import Migration0105 from "./Migrations/105_CortexLandingDecisions.ts";
+import Migration0106 from "./Migrations/106_CortexAutopilotRuns.ts";
+import Migration0107 from "./Migrations/107_CortexAutopilotAutoApprove.ts";
+import Migration0108 from "./Migrations/108_ScheduledTaskBotTemplate.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -213,6 +220,13 @@ const migrationEntries = [
   [99, "CortexExecutionAttempts", Migration0099],
   [100, "CortexExecutionEndReason", Migration0100],
   [101, "CortexExecutionActiveTask", Migration0101],
+  [102, "CortexExecutionLanding", Migration0102],
+  [103, "CortexDecisions", Migration0103],
+  [104, "CortexLandingFailure", Migration0104],
+  [105, "CortexLandingDecisions", Migration0105],
+  [106, "CortexAutopilotRuns", Migration0106],
+  [107, "CortexAutopilotAutoApprove", Migration0107],
+  [108, "ScheduledTaskBotTemplate", Migration0108],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

@@ -125,6 +125,26 @@ describe("acpRegistrySnapshotReadiness", () => {
     expect(model?.capabilities?.optionDescriptors).toEqual([fastMode]);
   });
 
+  it.each([
+    ["devin", ["acp", "--agent-type", "review"], "specialized"],
+    ["C:\\Agent Tools\\devin.exe", ["acp", "--agent-type=codemap"], "unsupported"],
+    ["devin", ["acp", "--agent-type", "summarizer"], "unsupported"],
+    ["devin", ["acp"], undefined],
+    ["other-agent", ["acp", "--agent-type", "review"], undefined],
+    ["devin", ["acp", "--cloud", "--agent-type", "review"], undefined],
+  ] as const)(
+    "identifies review suitability from %s %j",
+    (commandPath, commandArgs, suitability) => {
+      const snapshot = buildCheckedAcpRegistrySnapshot({
+        ...identity,
+        settings: decodeSettings({ source: "local", commandPath, commandArgs }),
+        checkedAt: "2026-08-13T10:00:00.000Z",
+        inspection: { status: "ready", agentId: commandPath, version: null, distribution: "local" },
+      });
+      expect(snapshot.reviewSuitability).toBe(suitability);
+    },
+  );
+
   it("shows the version reported by a local ACP agent", () => {
     const probe = acpRegistryProbeResult(identity.instanceId, {
       sessionId: "test-session",

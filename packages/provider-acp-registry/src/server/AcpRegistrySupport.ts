@@ -1723,8 +1723,45 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
     },
   );
 
-  const validateLocalExecutable = (command: string) =>
-    platform === "win32" && /\.(?:cmd|bat)$/iu.test(command)
+  const resolveLocalExecutable = (settings: AcpRegistrySettings, env: NodeJS.ProcessEnv) => {
+    const command = settings.commandPath.trim();
+    const executable = resolveExecutable(command, platform, env);
+    if (
+      platform !== "win32" ||
+      !/^devin(?:\.exe)?$/iu.test(command) ||
+      (executable !== undefined && !settings.preferDevinDesktopCli)
+    ) {
+      return executable;
+    }
+    const root = env.LOCALAPPDATA;
+    if (!root || !path.isAbsolute(root)) return executable;
+    // Desktop ships a CLI inside its extension; the top-level Devin.exe opens the editor.
+    const bundled = path.join(
+      root,
+      "Programs/Devin/resources/app/extensions/windsurf/devin/bin/devin.exe",
+    );
+    return (
+      resolveExecutable(bundled, platform, env) ??
+      executable ??
+      resolveExecutable(path.join(root, "devin/cli/bin/devin.exe"), platform, env)
+    );
+  };
+
+  const validateLocalExecutable = (command: string) => {
+    if (platform !== "win32") return Effect.void;
+    if (
+      /^DevinUserSetup-.*\.exe$/iu.test(path.basename(command)) ||
+      /(?:^|[\\/])(?:Programs|Program Files)[\\/]Devin[\\/]Devin\.exe$/iu.test(command)
+    ) {
+      return Effect.fail(
+        new AcpRegistryError({
+          reason: "runner_unavailable",
+          detail:
+            "Select the Devin CLI, not the desktop app or installer. Use devin with the acp argument.",
+        }),
+      );
+    }
+    return /\.(?:cmd|bat)$/iu.test(command)
       ? Effect.fail(
           new AcpRegistryError({
             reason: "runner_unavailable",
@@ -1733,13 +1770,14 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
           }),
         )
       : Effect.void;
+  };
 
   const inspect: AcpRegistryCatalog["Service"]["inspect"] = Effect.fn("AcpRegistryCatalog.inspect")(
     function* (settings, environment) {
       if (settings.source === "local") {
         const command = settings.commandPath.trim();
         if (!command) return { status: "unconfigured" } as const;
-        const executable = resolveExecutable(command, platform, environment ?? hostEnvironment);
+        const executable = resolveLocalExecutable(settings, environment ?? hostEnvironment);
         if (executable !== undefined) yield* validateLocalExecutable(executable);
         return executable === undefined
           ? ({
@@ -1862,7 +1900,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
           });
         }
         const env = environment ?? hostEnvironment;
-        const command = resolveExecutable(executable, platform, env);
+        const command = resolveLocalExecutable(settings, env);
         if (command === undefined) {
           return yield* new AcpRegistryError({
             reason: "runner_unavailable",

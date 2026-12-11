@@ -1,6 +1,7 @@
 import { assert, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  type CortexDecision,
   type OrchestrationV2ThreadProjection,
   ProjectId,
   RunId,
@@ -15,7 +16,11 @@ import * as Ref from "effect/Ref";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as CortexAttemptSupervisor from "./CortexAttemptSupervisor.ts";
+import * as CortexCrossReview from "./CortexCrossReview.ts";
+import * as CortexDecisions from "./CortexDecisions.ts";
+import * as CortexDecisionsTestkit from "./CortexDecisions.testkit.ts";
 import * as CortexExecutionStore from "./CortexExecutionStore.ts";
+import * as CortexSuccessTransition from "./CortexSuccessTransition.ts";
 import * as CortexWorktreeVerification from "./CortexWorktreeVerification.ts";
 
 const projectId = ProjectId.make("project:supervisor");
@@ -24,6 +29,16 @@ const runId = RunId.make("run:supervisor");
 const attemptId = "attempt:supervisor";
 const at = "2026-01-01T00:00:00.000Z";
 const head = "a".repeat(40);
+const crossReviewLayer = Layer.mock(CortexCrossReview.CortexCrossReview)({
+  review: () =>
+    Effect.succeed({
+      status: "unavailable",
+      summary: "No independent reviewer in this fixture.",
+      findings: [],
+      failureReason: "provider-unavailable",
+      reviewedAt: at,
+    }),
+});
 
 const task = {
   key: "P1",
@@ -45,8 +60,8 @@ const passingInspection = {
   evidence: {
     commands: ["passed"],
     changeTracking: "passed",
-    secrets: "unavailable",
-    filePolicy: "unavailable",
+    secrets: "passed",
+    filePolicy: "passed",
     selfCheck: "passed",
   },
   snapshot: { head, changedPaths: [], digest: "" },
@@ -95,6 +110,39 @@ const verifierLayer = (
       ),
   });
 
+interface LandingInput {
+  readonly projectId: ProjectId;
+  readonly attemptId: string;
+  readonly at: string;
+}
+
+const landed = (landedAt: string) => ({
+  state: "landed" as const,
+  landedAt,
+  checkpointPath: `.cortex/checkpoints/${attemptId}.json`,
+  projectHead: head,
+  worktreeCommit: null,
+});
+
+type Landed = ReturnType<typeof landed>;
+
+const landingLayerFor = (
+  land: (
+    input: LandingInput,
+  ) => Effect.Effect<Landed, CortexSuccessTransition.CortexSuccessTransitionError>,
+) =>
+  Layer.mock(CortexSuccessTransition.CortexSuccessTransition)({
+    review: () =>
+      Effect.succeed({
+        diff: "",
+        verification: { state: "passed" as const, failed: [], unavailable: [] },
+      }),
+    land,
+    undo: () => Effect.die("undo is covered by CortexSuccessTransition tests"),
+  });
+
+const landingLayer = landingLayerFor(() => Effect.succeed(landed(at)));
+
 const projection = {
   messages: [{ role: "assistant", runId, text: selfCheck }],
 } as unknown as OrchestrationV2ThreadProjection;
@@ -103,13 +151,18 @@ const makeLayer = (
   threadLayer: Layer.Layer<ThreadManagementService.ThreadManagementService>,
   verdict: typeof passingInspection | typeof blockingInspection,
   seen?: Ref.Ref<string | null>,
+  transitionLayer: Layer.Layer<CortexSuccessTransition.CortexSuccessTransition> = landingLayer,
+  decisionsLayer: Layer.Layer<CortexDecisions.CortexDecisions> = CortexDecisionsTestkit.layer,
 ) =>
   CortexAttemptSupervisor.layer.pipe(
     Layer.provideMerge(
       CortexExecutionStore.layer.pipe(Layer.provide(verifierLayer(verdict, seen))),
     ),
+    Layer.provideMerge(transitionLayer),
+    Layer.provideMerge(decisionsLayer),
     Layer.provideMerge(Sqlite.layerMemory),
     Layer.provide(threadLayer),
+    Layer.provide(crossReviewLayer),
     Layer.provide(NodeServices.layer),
   );
 
@@ -144,6 +197,7 @@ it.live("dispatches the task turn and settles the attempt through verification",
     Effect.gen(function* () {
       const sent = yield* Ref.make<ThreadManagementService.ThreadManagementSendInput | null>(null);
       const seen = yield* Ref.make<string | null>(null);
+      const lands = yield* Ref.make<ReadonlyArray<LandingInput>>([]);
       const threadLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
         sendToThread: (input) =>
           Ref.set(sent, input).pipe(
@@ -154,7 +208,10 @@ it.live("dispatches the task turn and settles the attempt through verification",
         waitForThread: () => Effect.succeed(completedWait),
         getThreadProjection: () => Effect.succeed(projection),
       });
-      const layer = makeLayer(threadLayer, passingInspection, seen);
+      const recordingLandingLayer = landingLayerFor((input) =>
+        Ref.update(lands, (calls) => [...calls, input]).pipe(Effect.as(landed(input.at))),
+      );
+      const layer = makeLayer(threadLayer, passingInspection, seen, recordingLandingLayer);
 
       yield* Effect.gen(function* () {
         const store = yield* CortexExecutionStore.CortexExecutionStore;
@@ -178,6 +235,33 @@ it.live("dispatches the task turn and settles the attempt through verification",
             "Not changed: <paths you left untouched, or none>",
           ].join("\n"),
         );
+        // A retry carries the previous run's outcome ahead of the verification contract.
+        assert.equal(
+          CortexAttemptSupervisor.cortexAttemptTurnText(
+            {
+              ...task,
+              verification: [],
+              retryContext: "The previous attempt ended as blocked.",
+            },
+            [],
+          ),
+          [
+            "Cortex task P1: Example task",
+            "",
+            "Do the work",
+            "",
+            "Context from the previous attempt:",
+            "The previous attempt ended as blocked.",
+            "",
+            "Verification checks that will run in this worktree:",
+            "None. Verification is limited to the recorded file changes.",
+            "",
+            "Required self-check lines in your final message:",
+            "Files changed: <paths you changed, or none>",
+            "Tests run: <command and its exit code, or none>",
+            "Not changed: <paths you left untouched, or none>",
+          ].join("\n"),
+        );
 
         yield* supervisor.supervise({
           projectId,
@@ -187,6 +271,11 @@ it.live("dispatches the task turn and settles the attempt through verification",
         });
 
         assert.equal((yield* store.get(attemptId))?.status, "verified");
+        // A verified attempt is handed to the success transition exactly once.
+        const completedLandings = yield* Ref.get(lands);
+        assert.equal(completedLandings.length, 1);
+        assert.equal(completedLandings[0]?.projectId, projectId);
+        assert.equal(completedLandings[0]?.attemptId, attemptId);
         // The self-check is graded from the turn's own transcript, never from a caller.
         assert.equal(yield* Ref.get(seen), selfCheck);
         const dispatched = yield* Ref.get(sent);
@@ -212,6 +301,124 @@ it.live("dispatches the task turn and settles the attempt through verification",
         assert.equal(dispatched?.mode, "queue");
         assert.equal(dispatched?.commandId, `cortex:${attemptId}:dispatch`);
         assert.equal(dispatched?.messageId, `cortex:${attemptId}:message`);
+      }).pipe(Effect.provide(layer));
+    }),
+  ),
+);
+
+it.live("pauses a high-impact verified attempt on a landing review card", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const lands = yield* Ref.make(0);
+      const reviews = yield* Ref.make<ReadonlyArray<unknown>>([]);
+      const threadLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
+        sendToThread: () =>
+          Effect.succeed({
+            run: { id: runId, status: "running" },
+          } as unknown as ThreadManagementService.ThreadManagementSendResult),
+        waitForThread: () => Effect.succeed(completedWait),
+        getThreadProjection: () => Effect.succeed(projection),
+      });
+      const noLanding = landingLayerFor(() =>
+        Ref.update(lands, (count) => count + 1).pipe(Effect.as(landed(at))),
+      );
+      const decisionsLayer = CortexDecisionsTestkit.layerWith({
+        createLandingDecision: (input) =>
+          Ref.update(reviews, (calls) => [...calls, input]).pipe(
+            Effect.as({ decisionId: "landing-review", status: "pending" } as CortexDecision),
+          ),
+      });
+      const layer = makeLayer(threadLayer, passingInspection, undefined, noLanding, decisionsLayer);
+
+      yield* Effect.gen(function* () {
+        const store = yield* CortexExecutionStore.CortexExecutionStore;
+        const supervisor = yield* CortexAttemptSupervisor.CortexAttemptSupervisor;
+        const highImpactTask = { ...task, impact: 5 } as const;
+        yield* store.create({ attemptId, projectId, task: highImpactTask, at });
+        yield* store.decide({ attemptId, actor: "owner", approved: true, at });
+        yield* store.markRunning({
+          attemptId,
+          threadId,
+          projectRoot: "/repo",
+          worktreePath: "/worktree",
+          at,
+        });
+
+        yield* supervisor.supervise({
+          projectId,
+          attemptId,
+          threadId,
+          completedDependencies: [],
+        });
+
+        assert.equal((yield* store.get(attemptId))?.status, "verified");
+        assert.equal(yield* Ref.get(lands), 0);
+        const reviewCalls = yield* Ref.get(reviews);
+        assert.equal(reviewCalls.length, 1);
+        assert.equal(
+          (reviewCalls[0] as { readonly task: { readonly impact: number } }).task.impact,
+          5,
+        );
+      }).pipe(Effect.provide(layer));
+    }),
+  ),
+);
+
+it.live("keeps a failed landing verified so it can be retried", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const lands = yield* Ref.make(0);
+      const threadLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
+        sendToThread: () =>
+          Effect.succeed({
+            run: { id: runId, status: "running" },
+          } as unknown as ThreadManagementService.ThreadManagementSendResult),
+        waitForThread: () => Effect.succeed(completedWait),
+        getThreadProjection: () => Effect.succeed(projection),
+      });
+      const flakyLandingLayer = landingLayerFor(() =>
+        Ref.updateAndGet(lands, (count) => count + 1).pipe(
+          Effect.flatMap((count) =>
+            count === 1
+              ? Effect.fail(
+                  new CortexSuccessTransition.CortexSuccessTransitionError({
+                    operation: "land",
+                    detail: "The project HEAD moved after this attempt was verified.",
+                  }),
+                )
+              : Effect.succeed(landed("2026-01-01T00:00:01.000Z")),
+          ),
+        ),
+      );
+      const layer = makeLayer(threadLayer, passingInspection, undefined, flakyLandingLayer);
+
+      yield* Effect.gen(function* () {
+        const store = yield* CortexExecutionStore.CortexExecutionStore;
+        const supervisor = yield* CortexAttemptSupervisor.CortexAttemptSupervisor;
+        const transition = yield* CortexSuccessTransition.CortexSuccessTransition;
+        yield* startAttempt(store);
+
+        yield* supervisor.supervise({
+          projectId,
+          attemptId,
+          threadId,
+          completedDependencies: [],
+        });
+
+        // A failed success transition must not downgrade or discard the verified attempt.
+        const failed = yield* store.get(attemptId);
+        assert.equal(failed?.status, "verified");
+        assert.isNull(failed?.landing_json);
+        assert.equal(yield* Ref.get(lands), 1);
+
+        // The same state the UI offers a retry for is accepted by the transition a second time.
+        const retried = yield* transition.land({
+          projectId,
+          attemptId,
+          at: "2026-01-01T00:00:02.000Z",
+        });
+        assert.equal(retried.state, "landed");
+        assert.equal(yield* Ref.get(lands), 2);
       }).pipe(Effect.provide(layer));
     }),
   ),
@@ -288,15 +495,18 @@ it.live("marks the attempt interrupted when its turn does not complete", () =>
   ),
 );
 
-it.live("records a timed-out turn as its own end reason", () =>
+it.live("interrupts a timed-out turn and records its own end reason", () =>
   Effect.scoped(
     Effect.gen(function* () {
+      const stopped = yield* Deferred.make<void>();
       const threadLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
         sendToThread: () =>
           Effect.succeed({
             run: { id: runId, status: "running" },
           } as unknown as ThreadManagementService.ThreadManagementSendResult),
         waitForThread: () => Effect.succeed(timedOutWait),
+        interruptThread: () =>
+          Deferred.succeed(stopped, undefined).pipe(Effect.as({ type: "no_active_run" as const })),
       });
       const layer = makeLayer(threadLayer, passingInspection);
 
@@ -312,6 +522,7 @@ it.live("records a timed-out turn as its own end reason", () =>
           completedDependencies: [],
         });
 
+        yield* Deferred.await(stopped);
         const row = yield* store.get(attemptId);
         assert.equal(row?.status, "interrupted");
         assert.equal(row?.end_reason, "timed_out");
@@ -381,8 +592,11 @@ it.live("interrupts running verification when the attempt is cancelled", () =>
       });
       const layer = CortexAttemptSupervisor.layer.pipe(
         Layer.provideMerge(CortexExecutionStore.layer.pipe(Layer.provide(blockingVerifier))),
+        Layer.provideMerge(landingLayer),
+        Layer.provideMerge(CortexDecisionsTestkit.layer),
         Layer.provideMerge(Sqlite.layerMemory),
         Layer.provide(threadLayer),
+        Layer.provide(crossReviewLayer),
         Layer.provide(NodeServices.layer),
       );
 

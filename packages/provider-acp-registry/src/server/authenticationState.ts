@@ -38,7 +38,11 @@ export const makeAcpRegistryAuthenticationState = Effect.fn("makeAcpRegistryAuth
     // Cosmetic settings and model discovery do not change the account binding.
     const binding = yield* hash({
       ...(input.settings.source === "local"
-        ? { source: "local", commandArgs: input.settings.commandArgs }
+        ? {
+            source: "local",
+            commandArgs: input.settings.commandArgs,
+            ...(input.settings.preferDevinDesktopCli ? { preferDevinDesktopCli: true } : {}),
+          }
         : {}),
       agentId: input.settings.agentId,
       commandPath: input.settings.commandPath,

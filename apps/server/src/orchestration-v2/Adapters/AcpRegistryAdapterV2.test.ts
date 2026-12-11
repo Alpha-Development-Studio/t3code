@@ -209,7 +209,7 @@ const openClaudeReplaySession = Effect.fn("openClaudeReplaySession")(function* (
   entries: ReadonlyArray<unknown>,
   replayGate?: ProviderReplayGate,
   continuationEnabled = true,
-  agentId = "claude-acp",
+  agent: string | { source: "local"; commandPath: string; commandArgs: string[] } = "claude-acp",
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -251,7 +251,9 @@ const openClaudeReplaySession = Effect.fn("openClaudeReplaySession")(function* (
   const adapterOptions = {
     selfInvocation: yield* resolveSelfInvocation(),
     instanceId,
-    settings: yield* decodeAcpRegistryAdapterSettings({ agentId }),
+    settings: yield* decodeAcpRegistryAdapterSettings(
+      typeof agent === "string" ? { agentId: agent } : agent,
+    ),
     environment: {},
     ...(continuationEnabled ? { continuationRequests } : {}),
     makeRuntime: (runtimeInput: Parameters<typeof replayRuntime>[0]) => {
@@ -2285,7 +2287,17 @@ describe("AcpRegistryAdapterV2", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
-  it.effect("retains streamed child tool output through the generic Devin route", () =>
+  it.effect.each([
+    { source: "registry", agent: "devin" },
+    {
+      source: "local",
+      agent: {
+        source: "local" as const,
+        commandPath: "C:\\Agent Tools\\devin.exe",
+        commandArgs: ["acp", "--agent-type", "review"],
+      },
+    },
+  ])("retains streamed child tool output through the $source Devin route", ({ agent }) =>
     Effect.gen(function* () {
       const { update } = claudeFrames;
       const session = yield* openClaudeReplaySession(
@@ -2374,8 +2386,15 @@ describe("AcpRegistryAdapterV2", () => {
         ],
         undefined,
         false,
-        "devin",
+        agent,
       );
+      const initialize = (yield* Queue.take(session.outgoing)) as {
+        method: string;
+        params: { clientCapabilities: { terminal: boolean; _meta?: Record<string, unknown> } };
+      };
+      assert.equal(initialize.method, "initialize");
+      assert.isTrue(initialize.params.clientCapabilities.terminal);
+      assert.isTrue(initialize.params.clientCapabilities._meta?.["cognition.ai/subagentSupport"]);
       yield* session.runtime.startTurn(session.turnInput(1));
       const events = yield* session.throughMarker("tools complete");
       const child = events.find((event) => event.type === "subagent.updated");

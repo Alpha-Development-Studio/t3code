@@ -1,11 +1,17 @@
 import {
   AuthOrchestrationOperateScope,
   type EnvironmentId,
+  type ProviderInstanceId,
+  type ServerProvider,
   type ScopedThreadRef,
   type ThreadId,
+  type UsageLimitSourceSnapshots,
 } from "@t3tools/contracts";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { useProjectCortexExecutionsQuery } from "../files/projectFilesQueryState";
+import {
+  useProjectCortexDecisionsQuery,
+  useProjectCortexExecutionsQuery,
+} from "../files/projectFilesQueryState";
 import { useRightPanelStore } from "../../rightPanelStore";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
@@ -46,6 +52,7 @@ import { cn } from "~/lib/utils";
 import { textDirection } from "~/textDirection";
 import { useClientSettings } from "../../hooks/useSettings";
 import { GuestShareIndicator } from "./GuestShareControls";
+import { ProviderQuotaIndicator } from "./ProviderQuotaIndicator";
 
 interface ChatHeaderProps {
   activeThreadEnvironmentId: EnvironmentId;
@@ -60,6 +67,10 @@ interface ChatHeaderProps {
   onNewThreadInProject: () => void;
   onOpenProjectSettings?: (() => void) | undefined;
   onFindInThread?: ((threadRef: ScopedThreadRef) => void) | undefined;
+  activeProviderInstanceId?: ProviderInstanceId | null | undefined;
+  activeModelId?: string | null | undefined;
+  providerStatuses?: readonly ServerProvider[] | undefined;
+  usageLimitSources?: UsageLimitSourceSnapshots | undefined;
 }
 
 function resolveRenameCommit(input: {
@@ -85,6 +96,10 @@ export const ChatHeader = memo(function ChatHeader({
   onNewThreadInProject,
   onOpenProjectSettings,
   onFindInThread,
+  activeProviderInstanceId,
+  activeModelId,
+  providerStatuses,
+  usageLimitSources,
 }: ChatHeaderProps) {
   const gt = useGT();
   const activeProjectName = activeProject?.isScratch ? gt("No project") : activeProject?.title;
@@ -99,16 +114,25 @@ export const ChatHeader = memo(function ChatHeader({
     activeProject?.isScratch ? undefined : activeProject?.id,
     activeProject !== null && !activeProject.isScratch,
   );
-  const awaitingCortexApprovals = cortexExecutions.attempts.filter(
-    (attempt) => attempt.status === "awaiting_approval",
-  ).length;
-  // Approvals are created by the server, so a mounted header polls to keep the badge honest.
-  const refreshCortexExecutions = cortexExecutions.refresh;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- polls server-created approvals while the header stays mounted
-  useEffect(() => {
-    const timer = window.setInterval(refreshCortexExecutions, 20_000);
-    return () => window.clearInterval(timer);
-  }, [refreshCortexExecutions]);
+  const cortexDecisions = useProjectCortexDecisionsQuery(
+    activeThreadEnvironmentId,
+    activeProject?.isScratch ? undefined : activeProject?.id,
+    activeProject !== null && !activeProject.isScratch,
+  );
+  const pendingDecisions = cortexDecisions.decisions.filter(
+    (decision) => decision.status === "pending",
+  );
+  const decidedAttemptIds = new Set(
+    pendingDecisions.flatMap((decision) =>
+      decision.attemptId === null ? [] : [decision.attemptId],
+    ),
+  );
+  const awaitingCortexApprovals =
+    pendingDecisions.length +
+    cortexExecutions.attempts.filter(
+      (attempt) =>
+        attempt.status === "awaiting_approval" && !decidedAttemptIds.has(attempt.attemptId),
+    ).length;
   const canOperateThread = useEnvironmentScope(
     activeThreadEnvironmentId,
     AuthOrchestrationOperateScope,
@@ -437,11 +461,19 @@ export const ChatHeader = memo(function ChatHeader({
           onClick={() => useRightPanelStore.getState().openFile(activeThreadRef, ".cortex/plan.md")}
         >
           <Badge variant="info" size="sm">
-            {gt("{count, plural, one {# Cortex approval} other {# Cortex approvals}}", {
+            {gt("{count, plural, one {# Cortex decision} other {# Cortex decisions}}", {
               count: awaitingCortexApprovals,
             })}
           </Badge>
         </button>
+      ) : null}
+      {activeProviderInstanceId ? (
+        <ProviderQuotaIndicator
+          providerInstanceId={activeProviderInstanceId}
+          providers={providerStatuses}
+          sources={usageLimitSources}
+          modelId={activeModelId}
+        />
       ) : null}
     </div>
   );

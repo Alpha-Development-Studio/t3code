@@ -1,3 +1,6 @@
+export const ALPHACODE_BUILD_GUIDE_URL =
+  "https://github.com/Alpha-Development-Studio/t3code/blob/HEAD/docs/operations/development.md#first-checkout";
+
 export const GITHUB_REPOSITORY_URL = "https://github.com/pingdotgg/t3code";
 
 export const IOS_APP_STORE_URL =

@@ -54,6 +54,7 @@ import {
   resolveAcpRegistryWizardNavigation,
   resolveWizardNavigation,
   updateProviderIdentityDraft,
+  type DevinAcpProfile,
   type ProviderIdentityDraft,
   type WizardNavigation,
 } from "./AddProviderInstanceDialog.logic";
@@ -361,17 +362,35 @@ export function AddProviderInstanceDialog({
     setHasAttemptedSubmit(false);
   };
 
-  const handleLocalAcpConfiguration = () => {
+  const handleLocalAcpConfiguration = (profile?: DevinAcpProfile) => {
     setDriver(ACP_REGISTRY_DRIVER_KIND);
     setSelectedAcp(null);
     setIsManualAcpConfiguration(true);
     setConfigByDriver((existing) => ({
       ...existing,
-      [ACP_REGISTRY_DRIVER_KIND]: { source: "local", commandArgs: [] },
+      [ACP_REGISTRY_DRIVER_KIND]:
+        profile === undefined
+          ? { source: "local", commandArgs: [] }
+          : {
+              source: "local",
+              commandPath: "devin",
+              preferDevinDesktopCli: true,
+              commandArgs: [
+                "acp",
+                "--process-model",
+                "in-process",
+                ...(profile === "default" ? [] : ["--agent-type", profile]),
+              ],
+            },
     }));
     setIdentityByDriver((existing) =>
       updateProviderIdentityDraft(existing, ACP_REGISTRY_DRIVER_KIND, {
-        label: gt("Local ACP"),
+        label:
+          profile === undefined
+            ? gt("Local ACP")
+            : profile === "default"
+              ? gt("Devin")
+              : gt("Devin ({profile})", { profile }),
         instanceIdOverride: null,
       }),
     );

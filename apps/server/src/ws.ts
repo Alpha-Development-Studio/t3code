@@ -208,7 +208,9 @@ import {
 import { parseBase64DataUrl } from "./imageMime.ts";
 import { deletePendingAttachment, issueAttachmentUploadUrl } from "./assets/AttachmentUpload.ts";
 import * as PortScanner from "./preview/PortScanner.ts";
+import * as CortexDecisions from "./workspace/CortexDecisions.ts";
 import * as CortexExecutions from "./workspace/CortexExecutions.ts";
+import * as CortexAutopilot from "./workspace/CortexAutopilot.ts";
 import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
 import * as KnownWorkspaces from "./workspace/KnownWorkspaces.ts";
 import * as WorkspaceFileSystem from "./workspace/WorkspaceFileSystem.ts";
@@ -1560,6 +1562,8 @@ export const layerWsRpc = (
       const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
       const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
       const cortexExecutions = yield* CortexExecutions.CortexExecutions;
+      const cortexAutopilot = yield* CortexAutopilot.CortexAutopilot;
+      const cortexDecisions = yield* CortexDecisions.CortexDecisions;
       const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
       const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
       const rpcClientIds = yield* Ref.make(new Set<RpcClientId>());
@@ -1698,7 +1702,8 @@ export const layerWsRpc = (
             if (importedThread !== null) {
               return yield* new AcpRegistryOperationError({
                 reason: "session_delete_failed",
-                message: "Delete the imported T3 thread before deleting its native ACP session.",
+                message:
+                  "Delete the imported AlphaCode thread before deleting its native ACP session.",
               });
             }
             yield* manager.deleteSession({
@@ -3027,6 +3032,38 @@ export const layerWsRpc = (
           ),
         [WS_METHODS.projectsCortexExecutions]: (input) =>
           cortexExecutions.list(input.projectId).pipe(Effect.map((attempts) => ({ attempts }))),
+        [WS_METHODS.projectsSubscribeCortexExecutions]: (input) =>
+          cortexExecutions.subscribe(input.projectId),
+        [WS_METHODS.projectsCortexAutopilots]: (input) => cortexAutopilot.list(input.projectId),
+        [WS_METHODS.projectsSubscribeCortexAutopilots]: (input) =>
+          cortexAutopilot.subscribe(input.projectId),
+        [WS_METHODS.projectsCortexStartAutopilot]: (input) =>
+          DateTime.now.pipe(
+            Effect.flatMap((now) =>
+              cortexAutopilot.start({
+                ...input,
+                at: DateTime.formatIso(now),
+              }),
+            ),
+          ),
+        [WS_METHODS.projectsCortexPauseAutopilot]: (input) =>
+          DateTime.now.pipe(
+            Effect.flatMap((now) =>
+              cortexAutopilot.pause({ ...input, at: DateTime.formatIso(now) }),
+            ),
+          ),
+        [WS_METHODS.projectsCortexResumeAutopilot]: (input) =>
+          DateTime.now.pipe(
+            Effect.flatMap((now) =>
+              cortexAutopilot.resume({ ...input, at: DateTime.formatIso(now) }),
+            ),
+          ),
+        [WS_METHODS.projectsCortexStopAutopilot]: (input) =>
+          DateTime.now.pipe(
+            Effect.flatMap((now) =>
+              cortexAutopilot.stop({ ...input, at: DateTime.formatIso(now) }),
+            ),
+          ),
         [WS_METHODS.projectsCortexApproveExecution]: (input) =>
           DateTime.now.pipe(
             Effect.flatMap((now) =>
@@ -3049,6 +3086,9 @@ export const layerWsRpc = (
                   projectId: input.projectId,
                   taskKey: input.taskKey,
                   attemptId,
+                  ...(input.retryOfAttemptId === undefined
+                    ? {}
+                    : { retryOfAttemptId: input.retryOfAttemptId }),
                   at: DateTime.formatIso(now),
                 })
                 .pipe(Effect.map((attempt) => ({ attempt }))),
@@ -3077,6 +3117,73 @@ export const layerWsRpc = (
                   at: DateTime.formatIso(now),
                 })
                 .pipe(Effect.map((attempt) => ({ attempt }))),
+            ),
+          ),
+        [WS_METHODS.projectsCortexUndoExecution]: (input) =>
+          DateTime.now.pipe(
+            Effect.flatMap((now) =>
+              cortexExecutions
+                .undo({
+                  projectId: input.projectId,
+                  attemptId: input.attemptId,
+                  at: DateTime.formatIso(now),
+                })
+                .pipe(Effect.map((attempt) => ({ attempt }))),
+            ),
+          ),
+        [WS_METHODS.projectsCortexLandExecution]: (input) =>
+          DateTime.now.pipe(
+            Effect.flatMap((now) =>
+              cortexExecutions
+                .land({
+                  projectId: input.projectId,
+                  attemptId: input.attemptId,
+                  at: DateTime.formatIso(now),
+                })
+                .pipe(Effect.map((attempt) => ({ attempt }))),
+            ),
+          ),
+        [WS_METHODS.projectsCortexDecisions]: (input) => cortexDecisions.list(input.projectId),
+        [WS_METHODS.projectsSubscribeCortexDecisions]: (input) =>
+          cortexDecisions.subscribe(input.projectId),
+        [WS_METHODS.projectsCortexResolveDecision]: (input) =>
+          DateTime.now.pipe(
+            Effect.flatMap((now) =>
+              cortexDecisions.resolve({
+                projectId: input.projectId,
+                decisionId: input.decisionId,
+                action: input.action,
+                actor: currentSession.subject,
+                ...(input.note === undefined ? {} : { note: input.note }),
+                at: DateTime.formatIso(now),
+              }),
+            ),
+          ),
+        [WS_METHODS.projectsCortexEditDecision]: (input) =>
+          cortexDecisions.editCommand({
+            projectId: input.projectId,
+            decisionId: input.decisionId,
+            command: input.command,
+          }),
+        [WS_METHODS.projectsCortexUpdateDecisionPolicy]: (input) =>
+          DateTime.now.pipe(
+            Effect.flatMap((now) =>
+              cortexDecisions
+                .updatePolicy({
+                  projectId: input.projectId,
+                  policy: input.policy,
+                  at: DateTime.formatIso(now),
+                })
+                .pipe(Effect.map((policy) => ({ policy }))),
+            ),
+          ),
+        [WS_METHODS.projectsCortexRequestPush]: (input) =>
+          DateTime.now.pipe(
+            Effect.flatMap((now) =>
+              cortexDecisions.requestPush({
+                projectId: input.projectId,
+                at: DateTime.formatIso(now),
+              }),
             ),
           ),
         [WS_METHODS.projectsMutate]: (mutation) =>

@@ -55,7 +55,7 @@ vi.mock(import("./AcpRegistrySearchStep"), async (original) => ({
   AcpRegistrySearchStep: ((props: {
     onPrepared: (agent: AcpRegistrySearchAgent) => void;
     onManualConfiguration: () => void;
-    onLocalConfiguration: () => void;
+    onLocalConfiguration: (profile?: "review") => void;
   }) => (
     <div>
       <button type="button" onClick={() => props.onPrepared(preparedAgent)}>
@@ -64,8 +64,11 @@ vi.mock(import("./AcpRegistrySearchStep"), async (original) => ({
       <button type="button" onClick={props.onManualConfiguration}>
         Enter registry agent
       </button>
-      <button type="button" onClick={props.onLocalConfiguration}>
+      <button type="button" onClick={() => props.onLocalConfiguration()}>
         Use local command
+      </button>
+      <button type="button" onClick={() => props.onLocalConfiguration("review")}>
+        Use Devin review
       </button>
     </div>
   )) as never,
@@ -289,6 +292,34 @@ describe("AddProviderInstanceDialog environment routing", () => {
     });
     expect(actions.onOpenChange).toHaveBeenCalledWith(false);
     expect(signInStep()).toBeNull();
+  });
+
+  it("saves a Devin review agent on the destination with an editable CLI path", async () => {
+    setup();
+    await using _screen = await render(dialog());
+    await click("Show more");
+    await click("Use Devin review");
+    const commandPath = "C:\\Agent Tools\\devin.exe";
+    await type("#add-provider-acpRegistry-manual-commandPath", commandPath);
+    await click("Next");
+    await click("Add instance");
+    expect(settingsHooks.useMutation).toHaveBeenCalledWith(remoteEnvironmentId);
+    expect(settingsHooks.mutate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        operation: "create",
+        instance: {
+          driver: "acpRegistry",
+          enabled: true,
+          displayName: "Devin (review)",
+          config: {
+            source: "local",
+            commandPath,
+            preferDevinDesktopCli: true,
+            commandArgs: ["acp", "--process-model", "in-process", "--agent-type", "review"],
+          },
+        },
+      }),
+    );
   });
 
   it("rejects a queued save after the provider grant is revoked", async () => {

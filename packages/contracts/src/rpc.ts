@@ -263,15 +263,35 @@ import {
 import {
   ProjectCortexApproveExecutionInput,
   ProjectCortexApproveExecutionResult,
+  ProjectCortexAutopilotControlInput,
+  ProjectCortexAutopilotResult,
+  ProjectCortexAutopilotsInput,
+  ProjectCortexAutopilotsResult,
   ProjectCortexCancelExecutionInput,
   ProjectCortexCancelExecutionResult,
   ProjectCortexCreateExecutionInput,
   ProjectCortexCreateExecutionResult,
+  ProjectCortexDecisionError,
+  ProjectCortexDecisionsInput,
+  ProjectCortexDecisionsResult,
+  ProjectCortexEditDecisionInput,
+  ProjectCortexEditDecisionResult,
   ProjectCortexExecutionError,
   ProjectCortexExecutionsInput,
   ProjectCortexExecutionsResult,
+  ProjectCortexLandExecutionInput,
+  ProjectCortexLandExecutionResult,
+  ProjectCortexRequestPushInput,
+  ProjectCortexRequestPushResult,
+  ProjectCortexResolveDecisionInput,
+  ProjectCortexResolveDecisionResult,
   ProjectCortexStartExecutionInput,
   ProjectCortexStartExecutionResult,
+  ProjectCortexStartAutopilotInput,
+  ProjectCortexUndoExecutionInput,
+  ProjectCortexUndoExecutionResult,
+  ProjectCortexUpdateDecisionPolicyInput,
+  ProjectCortexUpdateDecisionPolicyResult,
   ProjectCreateNewInput,
   ProjectCreateNewResult,
   ProjectCreateFromThreadInput,
@@ -454,10 +474,25 @@ export const WS_METHODS = {
   projectsListIgnoredFiles: "projects.listIgnoredFiles",
   projectsReadFile: "projects.readFile",
   projectsCortexExecutions: "projects.cortexExecutions",
+  projectsSubscribeCortexExecutions: "projects.subscribeCortexExecutions",
+  projectsCortexAutopilots: "projects.cortexAutopilots",
+  projectsSubscribeCortexAutopilots: "projects.subscribeCortexAutopilots",
+  projectsCortexStartAutopilot: "projects.cortexStartAutopilot",
+  projectsCortexPauseAutopilot: "projects.cortexPauseAutopilot",
+  projectsCortexResumeAutopilot: "projects.cortexResumeAutopilot",
+  projectsCortexStopAutopilot: "projects.cortexStopAutopilot",
   projectsCortexApproveExecution: "projects.cortexApproveExecution",
   projectsCortexCreateExecution: "projects.cortexCreateExecution",
   projectsCortexStartExecution: "projects.cortexStartExecution",
   projectsCortexCancelExecution: "projects.cortexCancelExecution",
+  projectsCortexUndoExecution: "projects.cortexUndoExecution",
+  projectsCortexLandExecution: "projects.cortexLandExecution",
+  projectsCortexDecisions: "projects.cortexDecisions",
+  projectsSubscribeCortexDecisions: "projects.subscribeCortexDecisions",
+  projectsCortexResolveDecision: "projects.cortexResolveDecision",
+  projectsCortexEditDecision: "projects.cortexEditDecision",
+  projectsCortexUpdateDecisionPolicy: "projects.cortexUpdateDecisionPolicy",
+  projectsCortexRequestPush: "projects.cortexRequestPush",
   projectsSearchContents: "projects.searchContents",
   projectsSearchEntries: "projects.searchEntries",
   projectsWriteFile: "projects.writeFile",
@@ -1559,6 +1594,56 @@ const WsProjectsCortexExecutionsRpc = Rpc.make(WS_METHODS.projectsCortexExecutio
   error: Schema.Union([ProjectCortexExecutionError, EnvironmentAuthorizationError]),
 });
 
+const WsProjectsSubscribeCortexExecutionsRpc = Rpc.make(
+  WS_METHODS.projectsSubscribeCortexExecutions,
+  {
+    payload: ProjectCortexExecutionsInput,
+    success: ProjectCortexExecutionsResult,
+    error: Schema.Union([ProjectCortexExecutionError, EnvironmentAuthorizationError]),
+    stream: true,
+  },
+);
+
+const WsProjectsCortexAutopilotsRpc = Rpc.make(WS_METHODS.projectsCortexAutopilots, {
+  payload: ProjectCortexAutopilotsInput,
+  success: ProjectCortexAutopilotsResult,
+  error: Schema.Union([ProjectCortexExecutionError, EnvironmentAuthorizationError]),
+});
+
+const WsProjectsSubscribeCortexAutopilotsRpc = Rpc.make(
+  WS_METHODS.projectsSubscribeCortexAutopilots,
+  {
+    payload: ProjectCortexAutopilotsInput,
+    success: ProjectCortexAutopilotsResult,
+    error: Schema.Union([ProjectCortexExecutionError, EnvironmentAuthorizationError]),
+    stream: true,
+  },
+);
+
+const WsProjectsCortexStartAutopilotRpc = Rpc.make(WS_METHODS.projectsCortexStartAutopilot, {
+  payload: ProjectCortexStartAutopilotInput,
+  success: ProjectCortexAutopilotResult,
+  error: Schema.Union([ProjectCortexExecutionError, EnvironmentAuthorizationError]),
+});
+
+const WsProjectsCortexPauseAutopilotRpc = Rpc.make(WS_METHODS.projectsCortexPauseAutopilot, {
+  payload: ProjectCortexAutopilotControlInput,
+  success: ProjectCortexAutopilotResult,
+  error: Schema.Union([ProjectCortexExecutionError, EnvironmentAuthorizationError]),
+});
+
+const WsProjectsCortexResumeAutopilotRpc = Rpc.make(WS_METHODS.projectsCortexResumeAutopilot, {
+  payload: ProjectCortexAutopilotControlInput,
+  success: ProjectCortexAutopilotResult,
+  error: Schema.Union([ProjectCortexExecutionError, EnvironmentAuthorizationError]),
+});
+
+const WsProjectsCortexStopAutopilotRpc = Rpc.make(WS_METHODS.projectsCortexStopAutopilot, {
+  payload: ProjectCortexAutopilotControlInput,
+  success: ProjectCortexAutopilotResult,
+  error: Schema.Union([ProjectCortexExecutionError, EnvironmentAuthorizationError]),
+});
+
 const WsProjectsCortexApproveExecutionRpc = Rpc.make(WS_METHODS.projectsCortexApproveExecution, {
   payload: ProjectCortexApproveExecutionInput,
   success: ProjectCortexApproveExecutionResult,
@@ -1581,6 +1666,61 @@ const WsProjectsCortexCancelExecutionRpc = Rpc.make(WS_METHODS.projectsCortexCan
   payload: ProjectCortexCancelExecutionInput,
   success: ProjectCortexCancelExecutionResult,
   error: Schema.Union([ProjectCortexExecutionError, EnvironmentAuthorizationError]),
+});
+
+const WsProjectsCortexUndoExecutionRpc = Rpc.make(WS_METHODS.projectsCortexUndoExecution, {
+  payload: ProjectCortexUndoExecutionInput,
+  success: ProjectCortexUndoExecutionResult,
+  error: Schema.Union([ProjectCortexExecutionError, EnvironmentAuthorizationError]),
+});
+
+const WsProjectsCortexLandExecutionRpc = Rpc.make(WS_METHODS.projectsCortexLandExecution, {
+  payload: ProjectCortexLandExecutionInput,
+  success: ProjectCortexLandExecutionResult,
+  error: Schema.Union([ProjectCortexExecutionError, EnvironmentAuthorizationError]),
+});
+
+const WsProjectsCortexDecisionsRpc = Rpc.make(WS_METHODS.projectsCortexDecisions, {
+  payload: ProjectCortexDecisionsInput,
+  success: ProjectCortexDecisionsResult,
+  error: Schema.Union([ProjectCortexDecisionError, EnvironmentAuthorizationError]),
+});
+
+const WsProjectsSubscribeCortexDecisionsRpc = Rpc.make(
+  WS_METHODS.projectsSubscribeCortexDecisions,
+  {
+    payload: ProjectCortexDecisionsInput,
+    success: ProjectCortexDecisionsResult,
+    error: Schema.Union([ProjectCortexDecisionError, EnvironmentAuthorizationError]),
+    stream: true,
+  },
+);
+
+const WsProjectsCortexResolveDecisionRpc = Rpc.make(WS_METHODS.projectsCortexResolveDecision, {
+  payload: ProjectCortexResolveDecisionInput,
+  success: ProjectCortexResolveDecisionResult,
+  error: Schema.Union([ProjectCortexDecisionError, EnvironmentAuthorizationError]),
+});
+
+const WsProjectsCortexEditDecisionRpc = Rpc.make(WS_METHODS.projectsCortexEditDecision, {
+  payload: ProjectCortexEditDecisionInput,
+  success: ProjectCortexEditDecisionResult,
+  error: Schema.Union([ProjectCortexDecisionError, EnvironmentAuthorizationError]),
+});
+
+const WsProjectsCortexUpdateDecisionPolicyRpc = Rpc.make(
+  WS_METHODS.projectsCortexUpdateDecisionPolicy,
+  {
+    payload: ProjectCortexUpdateDecisionPolicyInput,
+    success: ProjectCortexUpdateDecisionPolicyResult,
+    error: Schema.Union([ProjectCortexDecisionError, EnvironmentAuthorizationError]),
+  },
+);
+
+const WsProjectsCortexRequestPushRpc = Rpc.make(WS_METHODS.projectsCortexRequestPush, {
+  payload: ProjectCortexRequestPushInput,
+  success: ProjectCortexRequestPushResult,
+  error: Schema.Union([ProjectCortexDecisionError, EnvironmentAuthorizationError]),
 });
 
 const WsProjectsWriteFileRpc = Rpc.make(WS_METHODS.projectsWriteFile, {
@@ -2430,10 +2570,25 @@ export const WsRpcGroup = RpcGroup.make(
   WsProjectsListIgnoredFilesRpc,
   WsProjectsReadFileRpc,
   WsProjectsCortexExecutionsRpc,
+  WsProjectsSubscribeCortexExecutionsRpc,
+  WsProjectsCortexAutopilotsRpc,
+  WsProjectsSubscribeCortexAutopilotsRpc,
+  WsProjectsCortexStartAutopilotRpc,
+  WsProjectsCortexPauseAutopilotRpc,
+  WsProjectsCortexResumeAutopilotRpc,
+  WsProjectsCortexStopAutopilotRpc,
   WsProjectsCortexApproveExecutionRpc,
   WsProjectsCortexCreateExecutionRpc,
   WsProjectsCortexStartExecutionRpc,
   WsProjectsCortexCancelExecutionRpc,
+  WsProjectsCortexUndoExecutionRpc,
+  WsProjectsCortexLandExecutionRpc,
+  WsProjectsCortexDecisionsRpc,
+  WsProjectsSubscribeCortexDecisionsRpc,
+  WsProjectsCortexResolveDecisionRpc,
+  WsProjectsCortexEditDecisionRpc,
+  WsProjectsCortexUpdateDecisionPolicyRpc,
+  WsProjectsCortexRequestPushRpc,
   WsProjectsSearchContentsRpc,
   WsProjectsSearchEntriesRpc,
   WsProjectsEnsureScratchRpc,

@@ -81,11 +81,16 @@ describe("RPC authorization scopes", () => {
     expect(requiredScopeForRpcMethod(WS_METHODS.projectsCortexExecutions)).toBe(
       AuthOrchestrationReadScope,
     );
+    expect(requiredScopeForRpcMethod(WS_METHODS.projectsSubscribeCortexExecutions)).toBe(
+      AuthOrchestrationReadScope,
+    );
     for (const method of [
       WS_METHODS.projectsCortexApproveExecution,
       WS_METHODS.projectsCortexCreateExecution,
       WS_METHODS.projectsCortexStartExecution,
       WS_METHODS.projectsCortexCancelExecution,
+      WS_METHODS.projectsCortexUndoExecution,
+      WS_METHODS.projectsCortexLandExecution,
     ]) {
       expect(requiredScopeForRpcMethod(method)).toBe(AuthOrchestrationOperateScope);
     }

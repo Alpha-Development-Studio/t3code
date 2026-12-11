@@ -1,6 +1,26 @@
 import type * as AcpSchema from "effect-acp/compat";
 import type { AcpToolCallState } from "@t3tools/provider-acp/server/runtimeModel";
 import type { AcpAdapterV2SubagentUpdate } from "@t3tools/provider-acp/server/adapter";
+import type { AcpRegistrySettings } from "../settings.ts";
+
+export function isLocalDevinAcp(settings: AcpRegistrySettings): boolean {
+  return (
+    settings.source === "local" &&
+    settings.commandArgs[0] === "acp" &&
+    !settings.commandArgs.includes("--cloud") &&
+    /(?:^|[\\/])devin(?:\.exe)?$/iu.test(settings.commandPath)
+  );
+}
+
+export function devinReviewSuitability(settings: AcpRegistrySettings) {
+  if (!isLocalDevinAcp(settings)) return undefined;
+  const args = settings.commandArgs;
+  const index = args.findIndex((arg) => arg === "--agent-type" || arg.startsWith("--agent-type="));
+  if (index === -1) return undefined;
+  const role =
+    args[index] === "--agent-type" ? args[index + 1] : args[index]?.slice("--agent-type=".length);
+  return role === "review" ? "specialized" : "unsupported";
+}
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return typeof value === "object" && value !== null && !Array.isArray(value)

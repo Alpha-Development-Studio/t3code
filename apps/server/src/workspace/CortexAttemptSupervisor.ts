@@ -14,7 +14,11 @@ import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as CortexDecisions from "./CortexDecisions.ts";
+import * as CortexCrossReview from "./CortexCrossReview.ts";
 import * as CortexExecutionStore from "./CortexExecutionStore.ts";
+import * as CortexSuccessTransition from "./CortexSuccessTransition.ts";
+import { redactCortexSecrets } from "./CortexDecisionPolicy.ts";
 
 const TURN_TIMEOUT_MS = 30 * 60 * 1_000;
 
@@ -31,18 +35,21 @@ export interface CortexAttemptSupervisorInput {
  * self-check lines the server parses, and the dependency work the plan already counts as done.
  */
 export const cortexAttemptTurnText = (
-  task: CortexPlanTask,
+  task: CortexPlanTask & { readonly retryContext?: string | undefined },
   completedDependencies: ReadonlyArray<string>,
 ): string =>
   [
-    `Cortex task ${task.key}: ${task.title}`,
+    `Cortex task ${redactCortexSecrets(task.key)}: ${redactCortexSecrets(task.title)}`,
     "",
-    task.prompt,
+    redactCortexSecrets(task.prompt),
+    ...(task.retryContext === undefined
+      ? []
+      : ["", "Context from the previous attempt:", redactCortexSecrets(task.retryContext)]),
     "",
     "Verification checks that will run in this worktree:",
     ...(task.verification.length === 0
       ? ["None. Verification is limited to the recorded file changes."]
-      : task.verification.map((command, index) => `${index + 1}. ${command}`)),
+      : task.verification.map((command, index) => `${index + 1}. ${redactCortexSecrets(command)}`)),
     "",
     "Required self-check lines in your final message:",
     "Files changed: <paths you changed, or none>",
@@ -65,6 +72,9 @@ export class CortexAttemptSupervisor extends Context.Service<
 
 const make = Effect.gen(function* () {
   const store = yield* CortexExecutionStore.CortexExecutionStore;
+  const landing = yield* CortexSuccessTransition.CortexSuccessTransition;
+  const decisions = yield* CortexDecisions.CortexDecisions;
+  const crossReview = yield* CortexCrossReview.CortexCrossReview;
   const threads = yield* ThreadManagementService.ThreadManagementService;
   // A cancel request reaches the supervisor through this signal so verification's effect tree,
   // including the spawned check process, is interrupted rather than left running.
@@ -119,12 +129,28 @@ const make = Effect.gen(function* () {
 
       if (waited.timedOut) {
         yield* interrupt(input.attemptId, "timed_out");
+        yield* threads
+          .interruptThread({
+            projectId: input.projectId,
+            commandId: CommandId.make(`cortex:${input.attemptId}:timeout`),
+            threadId: input.threadId,
+            reason: "Cortex execution attempt timed out.",
+          })
+          .pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Cortex turn did not stop after its timeout.", {
+                attemptId: input.attemptId,
+                cause,
+              }),
+            ),
+          );
         return;
       }
       if (waited.run?.status !== "completed") {
         yield* interrupt(input.attemptId, "turn_failed");
         return;
       }
+      const workerRun = waited.run;
 
       const stop = yield* Deferred.make<void>();
       yield* Ref.update(stops, (current) => new Map(current).set(input.attemptId, stop));
@@ -157,7 +183,51 @@ const make = Effect.gen(function* () {
           attemptId: input.attemptId,
           at: DateTime.formatIso(finishedAt),
           ...(selfCheckOutput === null ? {} : { selfCheckOutput }),
+          crossReview: (reviewInput) => crossReview.review({ ...reviewInput, workerRun }),
         });
+        // Verification is the gate: only a proven pass moves into the project and advances the
+        // plan. A landing failure leaves the verified attempt inspectable instead of hiding it.
+        const settled = yield* store.get(input.attemptId);
+        if (settled?.status === "verified") {
+          // High-impact tasks pause on a review card. Low-impact tasks return null here and keep
+          // the existing automatic landing behavior.
+          const review = yield* decisions
+            .createLandingDecision({
+              projectId: input.projectId,
+              attemptId: input.attemptId,
+              task: settled.task,
+              at: DateTime.formatIso(finishedAt),
+            })
+            .pipe(
+              Effect.map((decision) => ({ ready: true as const, decision })),
+              Effect.catchCause((cause) =>
+                Effect.gen(function* () {
+                  yield* Effect.logWarning("Cortex landing review could not be prepared.", {
+                    attemptId: input.attemptId,
+                    cause,
+                  });
+                  return { ready: false as const, decision: null };
+                }),
+              ),
+            );
+          // A review error must not silently fall through to automatic landing.
+          if (review.ready && review.decision === null) {
+            yield* landing
+              .land({
+                projectId: input.projectId,
+                attemptId: input.attemptId,
+                at: DateTime.formatIso(finishedAt),
+              })
+              .pipe(
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("Cortex attempt landing stopped.", {
+                    attemptId: input.attemptId,
+                    cause,
+                  }),
+                ),
+              );
+          }
+        }
       }).pipe(
         // Cancellation wins over whichever verification step is running, and interrupting this
         // effect closes the check's child process.

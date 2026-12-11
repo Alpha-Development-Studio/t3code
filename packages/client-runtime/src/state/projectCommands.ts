@@ -32,6 +32,7 @@ import {
   createEnvironmentCommand,
   createEnvironmentRpcCommand,
   createEnvironmentRpcQueryAtomFamily,
+  createEnvironmentRpcSubscriptionAtomFamily,
 } from "./runtime.ts";
 import { createProject, deleteProject, updateProject } from "../operations/commands.ts";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
@@ -133,6 +134,30 @@ export function createProjectEnvironmentAtoms<R, E>(
     staleTimeMs: 5_000,
     idleTtlMs: 5 * 60_000,
   });
+  const cortexExecutionsLive = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+    label: "environment-data:projects:cortex-executions-live",
+    tag: WS_METHODS.projectsSubscribeCortexExecutions,
+  });
+  const listCortexAutopilots = createEnvironmentRpcQueryAtomFamily(runtime, {
+    label: "environment-data:projects:cortex-autopilots",
+    tag: WS_METHODS.projectsCortexAutopilots,
+    staleTimeMs: 5_000,
+    idleTtlMs: 5 * 60_000,
+  });
+  const cortexAutopilotsLive = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+    label: "environment-data:projects:cortex-autopilots-live",
+    tag: WS_METHODS.projectsSubscribeCortexAutopilots,
+  });
+  const listCortexDecisions = createEnvironmentRpcQueryAtomFamily(runtime, {
+    label: "environment-data:projects:cortex-decisions",
+    tag: WS_METHODS.projectsCortexDecisions,
+    staleTimeMs: 5_000,
+    idleTtlMs: 5 * 60_000,
+  });
+  const cortexDecisionsLive = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+    label: "environment-data:projects:cortex-decisions-live",
+    tag: WS_METHODS.projectsSubscribeCortexDecisions,
+  });
   const readFile = createEnvironmentRpcQueryAtomFamily(runtime, {
     label: "environment-data:projects:read-file",
     tag: WS_METHODS.projectsReadFile,
@@ -205,6 +230,11 @@ export function createProjectEnvironmentAtoms<R, E>(
     }),
     readFile,
     listCortexExecutions,
+    cortexExecutionsLive,
+    listCortexAutopilots,
+    cortexAutopilotsLive,
+    listCortexDecisions,
+    cortexDecisionsLive,
     optimisticFile: (target: OptimisticProjectFileTarget) =>
       optimisticFileFamily(optimisticProjectFileKey(target)),
     create: createEnvironmentCommand(runtime, {
@@ -286,6 +316,24 @@ export function createProjectEnvironmentAtoms<R, E>(
             fileMetadata.refreshPath(environmentId, path, registry);
         }),
     }),
+    createCortexExecution: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:projects:create-cortex-execution",
+      tag: WS_METHODS.projectsCortexCreateExecution,
+      concurrency: {
+        mode: "serial",
+        key: ({ environmentId, input }) =>
+          JSON.stringify([environmentId, input.projectId, input.taskKey]),
+      },
+      onSuccess: ({ environmentId, input }, registry) =>
+        Effect.sync(() =>
+          registry.refresh(
+            listCortexExecutions({
+              environmentId,
+              input: { projectId: input.projectId },
+            }),
+          ),
+        ),
+    }),
     approveCortexExecution: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:projects:approve-cortex-execution",
       tag: WS_METHODS.projectsCortexApproveExecution,
@@ -330,6 +378,14 @@ export function createProjectEnvironmentAtoms<R, E>(
         key: ({ environmentId, input }) => JSON.stringify([environmentId, input.projectId]),
       },
     }),
+    reviewCortexAttempt: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:projects:review-cortex-attempt",
+      tag: WS_METHODS.reviewGetDiffPreview,
+      concurrency: {
+        mode: "serial",
+        key: ({ environmentId, input }) => JSON.stringify([environmentId, input.cwd]),
+      },
+    }),
     cancelCortexExecution: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:projects:cancel-cortex-execution",
       tag: WS_METHODS.projectsCortexCancelExecution,
@@ -342,6 +398,192 @@ export function createProjectEnvironmentAtoms<R, E>(
         Effect.sync(() =>
           registry.refresh(
             listCortexExecutions({
+              environmentId,
+              input: { projectId: input.projectId },
+            }),
+          ),
+        ),
+    }),
+    landCortexExecution: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:projects:land-cortex-execution",
+      tag: WS_METHODS.projectsCortexLandExecution,
+      concurrency: {
+        mode: "serial",
+        key: ({ environmentId, input }) =>
+          JSON.stringify([environmentId, input.projectId, input.attemptId]),
+      },
+      onSuccess: ({ environmentId, input }, registry) =>
+        Effect.sync(() =>
+          registry.refresh(
+            listCortexExecutions({
+              environmentId,
+              input: { projectId: input.projectId },
+            }),
+          ),
+        ),
+    }),
+    undoCortexExecution: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:projects:undo-cortex-execution",
+      tag: WS_METHODS.projectsCortexUndoExecution,
+      concurrency: {
+        mode: "serial",
+        key: ({ environmentId, input }) =>
+          JSON.stringify([environmentId, input.projectId, input.attemptId]),
+      },
+      onSuccess: ({ environmentId, input }, registry) =>
+        Effect.sync(() =>
+          registry.refresh(
+            listCortexExecutions({
+              environmentId,
+              input: { projectId: input.projectId },
+            }),
+          ),
+        ),
+    }),
+    resolveCortexDecision: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:projects:resolve-cortex-decision",
+      tag: WS_METHODS.projectsCortexResolveDecision,
+      concurrency: {
+        mode: "serial",
+        key: ({ environmentId, input }) =>
+          JSON.stringify([environmentId, input.projectId, input.decisionId]),
+      },
+      onSuccess: ({ environmentId, input }, registry) =>
+        Effect.sync(() => {
+          registry.refresh(
+            listCortexDecisions({
+              environmentId,
+              input: { projectId: input.projectId },
+            }),
+          );
+          registry.refresh(
+            listCortexExecutions({
+              environmentId,
+              input: { projectId: input.projectId },
+            }),
+          );
+        }),
+    }),
+    startCortexAutopilot: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:projects:start-cortex-autopilot",
+      tag: WS_METHODS.projectsCortexStartAutopilot,
+      concurrency: {
+        mode: "serial",
+        key: ({ environmentId, input }) => JSON.stringify([environmentId, input.projectId]),
+      },
+      onSuccess: ({ environmentId, input }, registry) =>
+        Effect.sync(() => {
+          registry.refresh(
+            listCortexAutopilots({ environmentId, input: { projectId: input.projectId } }),
+          );
+          registry.refresh(
+            listCortexExecutions({ environmentId, input: { projectId: input.projectId } }),
+          );
+        }),
+    }),
+    pauseCortexAutopilot: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:projects:pause-cortex-autopilot",
+      tag: WS_METHODS.projectsCortexPauseAutopilot,
+      concurrency: {
+        mode: "serial",
+        key: ({ environmentId, input }) => JSON.stringify([environmentId, input.projectId]),
+      },
+      onSuccess: ({ environmentId, input }, registry) =>
+        Effect.sync(() => {
+          registry.refresh(
+            listCortexAutopilots({ environmentId, input: { projectId: input.projectId } }),
+          );
+          registry.refresh(
+            listCortexExecutions({ environmentId, input: { projectId: input.projectId } }),
+          );
+        }),
+    }),
+    resumeCortexAutopilot: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:projects:resume-cortex-autopilot",
+      tag: WS_METHODS.projectsCortexResumeAutopilot,
+      concurrency: {
+        mode: "serial",
+        key: ({ environmentId, input }) => JSON.stringify([environmentId, input.projectId]),
+      },
+      onSuccess: ({ environmentId, input }, registry) =>
+        Effect.sync(() => {
+          registry.refresh(
+            listCortexAutopilots({ environmentId, input: { projectId: input.projectId } }),
+          );
+          registry.refresh(
+            listCortexExecutions({ environmentId, input: { projectId: input.projectId } }),
+          );
+        }),
+    }),
+    stopCortexAutopilot: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:projects:stop-cortex-autopilot",
+      tag: WS_METHODS.projectsCortexStopAutopilot,
+      concurrency: {
+        mode: "serial",
+        key: ({ environmentId, input }) => JSON.stringify([environmentId, input.projectId]),
+      },
+      onSuccess: ({ environmentId, input }, registry) =>
+        Effect.sync(() => {
+          registry.refresh(
+            listCortexAutopilots({ environmentId, input: { projectId: input.projectId } }),
+          );
+          registry.refresh(
+            listCortexExecutions({ environmentId, input: { projectId: input.projectId } }),
+          );
+        }),
+    }),
+    editCortexDecision: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:projects:edit-cortex-decision",
+      tag: WS_METHODS.projectsCortexEditDecision,
+      concurrency: {
+        mode: "serial",
+        key: ({ environmentId, input }) =>
+          JSON.stringify([environmentId, input.projectId, input.decisionId]),
+      },
+      onSuccess: ({ environmentId, input }, registry) =>
+        Effect.sync(() => {
+          registry.refresh(
+            listCortexDecisions({
+              environmentId,
+              input: { projectId: input.projectId },
+            }),
+          );
+          registry.refresh(
+            listCortexExecutions({
+              environmentId,
+              input: { projectId: input.projectId },
+            }),
+          );
+        }),
+    }),
+    updateCortexDecisionPolicy: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:projects:update-cortex-decision-policy",
+      tag: WS_METHODS.projectsCortexUpdateDecisionPolicy,
+      concurrency: {
+        mode: "serial",
+        key: ({ environmentId, input }) => JSON.stringify([environmentId, input.projectId]),
+      },
+      onSuccess: ({ environmentId, input }, registry) =>
+        Effect.sync(() =>
+          registry.refresh(
+            listCortexDecisions({
+              environmentId,
+              input: { projectId: input.projectId },
+            }),
+          ),
+        ),
+    }),
+    requestCortexPush: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:projects:request-cortex-push",
+      tag: WS_METHODS.projectsCortexRequestPush,
+      concurrency: {
+        mode: "serial",
+        key: ({ environmentId, input }) => JSON.stringify([environmentId, input.projectId]),
+      },
+      onSuccess: ({ environmentId, input }, registry) =>
+        Effect.sync(() =>
+          registry.refresh(
+            listCortexDecisions({
               environmentId,
               input: { projectId: input.projectId },
             }),

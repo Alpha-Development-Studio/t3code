@@ -164,14 +164,30 @@ export async function generatePreparedServerCache(resourcesInput: string): Promi
   await import(NodeURL.pathToFileURL(NodePath.join(dist, server)).href);
   NodeModule.flushCompileCache();
   const active = NodeModule.getCompileCacheDir()!;
-  const entries = files
+  const candidates = files
     .filter((file) => file.endsWith(".mjs"))
     .flatMap((file) => {
       const key = cacheKey(active, NodePath.join(dist, file));
       if (!NodeFS.existsSync(NodePath.join(active, key))) return [];
-      NodeFS.copyFileSync(NodePath.join(active, key), NodePath.join(prepared, key));
-      return [{ module: `${archive}/apps/server/dist/${file}`, file: key }];
+      return [{ name: file, key, bytes: NodeFS.statSync(NodePath.join(active, key)).size }];
     });
+  // NSIS extracts each cache blob as a loose file. Keep the entry points and largest startup costs.
+  const selected =
+    archive === "server.asar"
+      ? candidates
+          .toSorted(
+            (a, b) =>
+              Number(b.name === cli || b.name === server) -
+                Number(a.name === cli || a.name === server) ||
+              b.bytes - a.bytes ||
+              a.name.localeCompare(b.name),
+          )
+          .slice(0, 10)
+      : candidates;
+  const entries = selected.map(({ name, key }) => {
+    NodeFS.copyFileSync(NodePath.join(active, key), NodePath.join(prepared, key));
+    return { module: `${archive}/apps/server/dist/${name}`, file: key };
+  });
   if (![cli, server].every((file) => entries.some((entry) => entry.module.endsWith(`/${file}`))))
     throw new Error("Packaged engine cache key format is unsupported");
   NodeFS.writeFileSync(

@@ -106,6 +106,9 @@ import { useAtomQueryRunner } from "~/state/use-atom-query-runner";
 import { AttachmentFilePreview } from "./AttachmentFilePreview";
 import { AudioPreview } from "./AudioPreview";
 import { BrowserDocumentFrame, isPdfPreviewFile } from "./BrowserDocumentFrame";
+import { CortexAttemptReview } from "./CortexAttemptReview";
+import { CortexAutopilotControls } from "./CortexAutopilotControls";
+import { CortexDecisionCards } from "./CortexDecisionCards";
 import { DelimitedTablePreview } from "./DelimitedTablePreview";
 import { PreviewImage } from "./PreviewImage";
 import FileBrowserPanel from "./FileBrowserPanel";
@@ -1202,6 +1205,22 @@ export default function FilePreviewPanel({
     attachment === undefined ? resolveFilePreviewPath(requestedPath, cwd) : requestedPath;
   const draft = typeof composerDraftTarget === "string";
   const gt = useGT();
+  const landingRecoveryHint = (recovery: string) => {
+    switch (recovery) {
+      case "restart_attempt":
+        return gt(
+          "The project or worktree changed after verification. Start a new attempt from the current project state.",
+        );
+      case "repair_plan":
+        return gt(
+          "The Cortex plan changed or is unavailable. Restore the plan task, then retry landing.",
+        );
+      case "retry_landing":
+        return gt("The verified worktree is still available. Retry landing to merge it.");
+      default:
+        return gt("This attempt can no longer land. Review it before starting another attempt.");
+    }
+  };
   const m = useMessages();
   const { resolvedTheme } = useTheme();
   const defaultWordWrap = useClientSettings((settings) => settings.wordWrap);
@@ -1259,23 +1278,35 @@ export default function FilePreviewPanel({
   );
   const canRevealCortexWorktree =
     canApproveCortexExecutions && availableEditors.includes("file-manager");
-  const cortexAttemptIsActive = cortexExecutions.attempts.some(
-    (attempt) =>
-      attempt.status === "approved" ||
-      attempt.status === "running" ||
-      attempt.status === "verifying",
-  );
-  const refreshCortexExecutions = cortexExecutions.refresh;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- polls the attempt list while a Cortex attempt is active so its status changes without reopening the file
-  useEffect(() => {
-    if (!cortexAttemptIsActive) return;
-    const timer = window.setInterval(refreshCortexExecutions, 5_000);
-    return () => window.clearInterval(timer);
-  }, [cortexAttemptIsActive, refreshCortexExecutions]);
   const [approvingCortexAttemptId, setApprovingCortexAttemptId] = useState<string | null>(null);
   const [rejectingCortexAttemptId, setRejectingCortexAttemptId] = useState<string | null>(null);
   const [startingCortexAttemptId, setStartingCortexAttemptId] = useState<string | null>(null);
+  const [creatingCortexTaskKey, setCreatingCortexTaskKey] = useState<string | null>(null);
+  const [createCortexError, setCreateCortexError] = useState<{
+    taskKey: string;
+    message: string;
+  } | null>(null);
+  const [retryingCortexAttemptId, setRetryingCortexAttemptId] = useState<string | null>(null);
+  const [retryCortexError, setRetryCortexError] = useState<{
+    attemptId: string;
+    message: string;
+  } | null>(null);
   const [cancellingCortexAttemptId, setCancellingCortexAttemptId] = useState<string | null>(null);
+  const [undoingCortexAttemptId, setUndoingCortexAttemptId] = useState<string | null>(null);
+  const [undoCortexError, setUndoCortexError] = useState<{
+    attemptId: string;
+    message: string;
+  } | null>(null);
+  const [landingCortexAttemptId, setLandingCortexAttemptId] = useState<string | null>(null);
+  const [landCortexError, setLandCortexError] = useState<{
+    attemptId: string;
+    message: string;
+  } | null>(null);
+  const [restartingLandingAttemptId, setRestartingLandingAttemptId] = useState<string | null>(null);
+  const [landingRecoveryError, setLandingRecoveryError] = useState<{
+    attemptId: string;
+    message: string;
+  } | null>(null);
   const [startCortexError, setStartCortexError] = useState<string | null>(null);
   const router = useRouter();
   const project = useProject(
@@ -1285,11 +1316,16 @@ export default function FilePreviewPanel({
   const openInEditor = useAtomCommand(shellEnvironment.openInEditor);
   const launchCortexAttemptThread = useAtomCommand(projectEnvironment.launchCortexAttemptThread);
   const approveCortexExecution = useAtomCommand(projectEnvironment.approveCortexExecution);
+  const createCortexExecution = useAtomCommand(projectEnvironment.createCortexExecution);
   const startCortexExecution = useAtomCommand(projectEnvironment.startCortexExecution);
   const cancelCortexExecution = useAtomCommand(projectEnvironment.cancelCortexExecution);
+  const undoCortexExecution = useAtomCommand(projectEnvironment.undoCortexExecution);
+  const landCortexExecution = useAtomCommand(projectEnvironment.landCortexExecution);
   const dependencyEligibleTaskKeys = file.data?.cortexPlan
     ? cortexDependencyEligibleTaskKeys(file.data.cortexPlan)
     : undefined;
+  const projectDefaults =
+    projectId === undefined ? null : resolveProjectSettings(settings, projectId, project).settings;
   const [fileRefreshRevision, setFileRefreshRevision] = useState(0);
   const attemptedPath = file.readError?.resolvedPath ?? file.readError?.operationPath;
   // Folder links fail file reads; retain mutation refresh to detect conversion to files. Host folders own
@@ -1654,6 +1690,29 @@ export default function FilePreviewPanel({
           <T>Plan preview is unavailable. The server may be older or the file may be too large.</T>
         </div>
       ) : null}
+      {relativePath === ".cortex/plan.md" && projectId !== undefined ? (
+        <CortexDecisionCards
+          environmentId={environmentId}
+          projectId={projectId}
+          enabled={true}
+          canOperate={canApproveCortexExecutions}
+        />
+      ) : null}
+      {relativePath === ".cortex/plan.md" &&
+      projectId !== undefined &&
+      projectDefaults !== null &&
+      file.data?.cortexPlan ? (
+        <CortexAutopilotControls
+          key={`${environmentId}:${projectId}`}
+          environmentId={environmentId}
+          projectId={projectId}
+          enabled={true}
+          hasOpenTasks={file.data.cortexPlan.tasks.length > 0}
+          planValid={file.data.cortexPlan.validationError === null}
+          modelSelection={projectDefaults.defaultModelSelection}
+          runtimeMode={projectDefaults.defaultRuntimeMode}
+        />
+      ) : null}
       {relativePath === ".cortex/plan.md" && file.data?.cortexPlan ? (
         <details className="max-h-56 shrink-0 overflow-auto border-b px-3 py-2 text-xs">
           <summary className="cursor-pointer font-medium">
@@ -1668,11 +1727,6 @@ export default function FilePreviewPanel({
           <p className="mt-1">
             {gt(
               "Dependency eligibility reflects checked tasks in this plan only; it does not establish readiness to execute.",
-            )}
-          </p>
-          <p className="mt-1">
-            {gt(
-              "Approval records a decision on this server. Provider routing and execution are not part of this preview.",
             )}
           </p>
           <p className="mt-1">
@@ -1739,8 +1793,54 @@ export default function FilePreviewPanel({
                 ) : null}
                 {(() => {
                   const attempt = cortexAttemptsByTask.get(task.key);
-                  if (!attempt) return null;
+                  if (!attempt) {
+                    if (
+                      !canApproveCortexExecutions ||
+                      projectId === undefined ||
+                      dependencyEligibleTaskKeys?.includes(task.key) !== true
+                    ) {
+                      return null;
+                    }
+                    return (
+                      <div className="mt-1 space-y-1">
+                        <button
+                          type="button"
+                          className="rounded border px-2 py-0.5 text-2xs hover:bg-muted disabled:opacity-50"
+                          disabled={creatingCortexTaskKey === task.key}
+                          onClick={() => {
+                            if (projectId === undefined) return;
+                            setCreateCortexError(null);
+                            setCreatingCortexTaskKey(task.key);
+                            void createCortexExecution({
+                              environmentId,
+                              input: { projectId, taskKey: task.key },
+                            })
+                              .then((result) => {
+                                if (result._tag === "Success") return;
+                                if (isAtomCommandInterrupted(result)) return;
+                                const cause = squashAtomCommandFailure(result);
+                                setCreateCortexError({
+                                  taskKey: task.key,
+                                  message:
+                                    cause instanceof Error
+                                      ? cause.message
+                                      : gt("The request failed."),
+                                });
+                              })
+                              .finally(() => setCreatingCortexTaskKey(null));
+                          }}
+                        >
+                          {gt("Request")}
+                        </button>
+                        {createCortexError?.taskKey === task.key ? (
+                          <div className="text-destructive">{createCortexError.message}</div>
+                        ) : null}
+                      </div>
+                    );
+                  }
                   const commandFailures = attempt.verification?.commandFailures ?? [];
+                  const crossReview = attempt.verification?.crossReview;
+                  const reviewer = crossReview?.reviewer;
                   return (
                     <div className="mt-1 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
@@ -1877,7 +1977,193 @@ export default function FilePreviewPanel({
                               : gt("Cancel")}
                           </button>
                         ) : null}
+                        {attempt.status === "verified" &&
+                        attempt.landing === undefined &&
+                        (attempt.landingFailure === undefined ||
+                          attempt.landingFailure.recovery === "retry_landing" ||
+                          attempt.landingFailure.recovery === "repair_plan") &&
+                        canApproveCortexExecutions &&
+                        projectId !== undefined ? (
+                          <button
+                            type="button"
+                            className="rounded border px-2 py-0.5 text-2xs hover:bg-muted disabled:opacity-50"
+                            disabled={landingCortexAttemptId === attempt.attemptId}
+                            onClick={() => {
+                              if (projectId === undefined) return;
+                              setLandCortexError(null);
+                              setLandingCortexAttemptId(attempt.attemptId);
+                              void landCortexExecution({
+                                environmentId,
+                                input: { projectId, attemptId: attempt.attemptId },
+                              })
+                                .then((result) => {
+                                  if (result._tag === "Success") return;
+                                  if (isAtomCommandInterrupted(result)) return;
+                                  const cause = squashAtomCommandFailure(result);
+                                  setLandCortexError({
+                                    attemptId: attempt.attemptId,
+                                    message:
+                                      cause instanceof Error
+                                        ? cause.message
+                                        : gt("Could not land this attempt."),
+                                  });
+                                })
+                                .finally(() => setLandingCortexAttemptId(null));
+                            }}
+                          >
+                            {landingCortexAttemptId === attempt.attemptId
+                              ? gt("Landing...")
+                              : gt("Retry landing")}
+                          </button>
+                        ) : null}
+                        {attempt.status === "verified" &&
+                        attempt.landing === undefined &&
+                        attempt.landingFailure?.recovery === "restart_attempt" &&
+                        canApproveCortexExecutions &&
+                        projectId !== undefined ? (
+                          <button
+                            type="button"
+                            className="rounded border px-2 py-0.5 text-2xs hover:bg-muted disabled:opacity-50"
+                            disabled={restartingLandingAttemptId === attempt.attemptId}
+                            onClick={() => {
+                              if (projectId === undefined) return;
+                              setLandingRecoveryError(null);
+                              setRestartingLandingAttemptId(attempt.attemptId);
+                              void createCortexExecution({
+                                environmentId,
+                                input: { projectId, taskKey: attempt.taskKey },
+                              })
+                                .then((result) => {
+                                  if (result._tag === "Success") return;
+                                  if (isAtomCommandInterrupted(result)) return;
+                                  const cause = squashAtomCommandFailure(result);
+                                  setLandingRecoveryError({
+                                    attemptId: attempt.attemptId,
+                                    message:
+                                      cause instanceof Error
+                                        ? cause.message
+                                        : gt("Could not start a new attempt."),
+                                  });
+                                })
+                                .finally(() => setRestartingLandingAttemptId(null));
+                            }}
+                          >
+                            {restartingLandingAttemptId === attempt.attemptId
+                              ? gt("Starting...")
+                              : gt("Start new attempt")}
+                          </button>
+                        ) : null}
+                        {attempt.status === "verified" &&
+                        attempt.landing?.state === "landed" &&
+                        canApproveCortexExecutions &&
+                        projectId !== undefined ? (
+                          <button
+                            type="button"
+                            className="rounded border px-2 py-0.5 text-2xs hover:bg-muted disabled:opacity-50"
+                            disabled={undoingCortexAttemptId === attempt.attemptId}
+                            onClick={() => {
+                              if (projectId === undefined) return;
+                              setUndoCortexError(null);
+                              setUndoingCortexAttemptId(attempt.attemptId);
+                              void undoCortexExecution({
+                                environmentId,
+                                input: { projectId, attemptId: attempt.attemptId },
+                              })
+                                .then((result) => {
+                                  if (result._tag === "Success") return;
+                                  if (isAtomCommandInterrupted(result)) return;
+                                  const cause = squashAtomCommandFailure(result);
+                                  setUndoCortexError({
+                                    attemptId: attempt.attemptId,
+                                    message:
+                                      cause instanceof Error
+                                        ? cause.message
+                                        : gt("Could not undo this landing."),
+                                  });
+                                })
+                                .finally(() => setUndoingCortexAttemptId(null));
+                            }}
+                          >
+                            {undoingCortexAttemptId === attempt.attemptId
+                              ? gt("Undoing...")
+                              : gt("Undo landing")}
+                          </button>
+                        ) : null}
+                        {(attempt.status === "blocked" ||
+                          attempt.status === "rejected" ||
+                          attempt.status === "interrupted") &&
+                        canApproveCortexExecutions &&
+                        projectId !== undefined ? (
+                          <button
+                            type="button"
+                            className="rounded border px-2 py-0.5 text-2xs hover:bg-muted disabled:opacity-50"
+                            disabled={retryingCortexAttemptId === attempt.attemptId}
+                            onClick={() => {
+                              if (projectId === undefined) return;
+                              setRetryCortexError(null);
+                              setRetryingCortexAttemptId(attempt.attemptId);
+                              void createCortexExecution({
+                                environmentId,
+                                input: {
+                                  projectId,
+                                  taskKey: attempt.taskKey,
+                                  retryOfAttemptId: attempt.attemptId,
+                                },
+                              })
+                                .then((result) => {
+                                  if (result._tag === "Failure") {
+                                    const cause = squashAtomCommandFailure(result);
+                                    setRetryCortexError({
+                                      attemptId: attempt.attemptId,
+                                      message:
+                                        cause instanceof Error
+                                          ? cause.message
+                                          : gt("Could not retry this attempt."),
+                                    });
+                                  }
+                                })
+                                .finally(() => setRetryingCortexAttemptId(null));
+                            }}
+                          >
+                            {retryingCortexAttemptId === attempt.attemptId
+                              ? gt("Retrying...")
+                              : gt("Retry")}
+                          </button>
+                        ) : null}
                       </div>
+                      {retryCortexError?.attemptId === attempt.attemptId ? (
+                        <div className="text-destructive">{retryCortexError.message}</div>
+                      ) : null}
+                      {undoCortexError?.attemptId === attempt.attemptId ? (
+                        <div className="text-destructive">{undoCortexError.message}</div>
+                      ) : null}
+                      {landCortexError?.attemptId === attempt.attemptId ? (
+                        <div className="text-destructive">{landCortexError.message}</div>
+                      ) : null}
+                      {landingRecoveryError?.attemptId === attempt.attemptId ? (
+                        <div className="text-destructive">{landingRecoveryError.message}</div>
+                      ) : null}
+                      {attempt.status === "verified" && attempt.landing === undefined ? (
+                        <div>
+                          {attempt.landingFailure ? (
+                            <>
+                              <div>{attempt.landingFailure.message}</div>
+                              <div>{landingRecoveryHint(attempt.landingFailure.recovery)}</div>
+                            </>
+                          ) : (
+                            <div>
+                              {gt(
+                                "Automatic landing did not complete. Retry to merge this verified attempt.",
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      ) : null}
+                      {attempt.landing ? (
+                        <div>
+                          {gt("Landing")}: {attempt.landing.state}
+                        </div>
+                      ) : null}
                       {attempt.approvalBy !== null && attempt.approvalAt !== null ? (
                         <div>
                           {gt("Decided by {actor}", { actor: attempt.approvalBy })}{" "}
@@ -1959,6 +2245,68 @@ export default function FilePreviewPanel({
                             </div>
                           ))}
                         </div>
+                      ) : null}
+                      {task.crossReview ? (
+                        <div className="rounded border p-1.5" aria-label={gt("Cross-model review")}>
+                          <div className="font-medium">
+                            {gt("Cross-model review")}:{" "}
+                            {crossReview
+                              ? crossReview.status.replaceAll("_", " ")
+                              : gt("Required before verification can pass")}
+                          </div>
+                          {reviewer ? (
+                            <div className="flex flex-wrap items-center gap-x-2">
+                              <span>
+                                {gt("Reviewer")}: {reviewer.providerName} · {reviewer.model}
+                              </span>
+                              <button
+                                type="button"
+                                className="underline underline-offset-2 focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+                                onClick={() => {
+                                  void router.navigate({
+                                    to: "/$environmentId/$threadId",
+                                    params: buildThreadRouteParams(
+                                      scopeThreadRef(
+                                        environmentId,
+                                        ThreadId.make(reviewer.threadId),
+                                      ),
+                                    ),
+                                  });
+                                }}
+                              >
+                                {gt("Open reviewer thread")}
+                              </button>
+                            </div>
+                          ) : null}
+                          {crossReview ? <p>{crossReview.summary}</p> : null}
+                          {crossReview?.failureReason ? (
+                            <p>
+                              {gt("Review blocked: {reason}", {
+                                reason: crossReview.failureReason.replaceAll("-", " "),
+                              })}
+                            </p>
+                          ) : null}
+                          {crossReview?.findings.map((finding) => (
+                            <p
+                              key={`${finding.severity}:${finding.path}:${finding.line ?? "none"}:${finding.finding}`}
+                            >
+                              <span className="font-medium">
+                                {finding.severity} · {finding.path}
+                                {finding.line === null ? "" : `:${finding.line}`}
+                              </span>
+                              {`: ${finding.finding}`}
+                            </p>
+                          ))}
+                        </div>
+                      ) : null}
+                      {canReadFiles && attempt.worktreePath !== null && attempt.baselineHead ? (
+                        <CortexAttemptReview
+                          key={attempt.attemptId}
+                          environmentId={environmentId}
+                          attemptId={attempt.attemptId}
+                          worktreePath={attempt.worktreePath}
+                          baselineHead={attempt.baselineHead}
+                        />
                       ) : null}
                     </div>
                   );

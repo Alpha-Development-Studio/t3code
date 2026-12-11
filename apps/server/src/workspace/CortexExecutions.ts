@@ -1,10 +1,12 @@
 import {
   CommandId,
+  type CortexAutoApproveRisk,
+  cortexDependencyEligibleTaskKeys,
   type CortexExecutionAttemptSummary,
-  type CortexExecutionCommandFailure,
-  type CortexExecutionVerification,
+  type CortexExecutionTaskSnapshot,
   type CortexPlanTask,
   ProjectCortexExecutionError,
+  type ProjectCortexExecutionsResult,
   type ProjectId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -12,81 +14,53 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
+import * as Stream from "effect/Stream";
 
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import { cortexAttemptSummary } from "./CortexAttemptSummary.ts";
+import * as CortexDecisions from "./CortexDecisions.ts";
 import * as CortexAttemptSupervisor from "./CortexAttemptSupervisor.ts";
 import * as CortexExecutionStore from "./CortexExecutionStore.ts";
+import * as CortexSuccessTransition from "./CortexSuccessTransition.ts";
 import * as WorkspaceFileSystem from "./WorkspaceFileSystem.ts";
+import { cortexPlanTaskMatchesSnapshot } from "./CortexPlan.ts";
+import { redactCortexSecrets } from "./CortexDecisionPolicy.ts";
 
 const CORTEX_PLAN_RELATIVE_PATH = ".cortex/plan.md";
 
-const isCommandFailure = (value: unknown): value is CortexExecutionCommandFailure => {
-  if (typeof value !== "object" || value === null) return false;
-  const entry = value as Record<string, unknown>;
-  return (
-    typeof entry.check === "string" &&
-    typeof entry.command === "string" &&
-    (entry.exitCode === null || typeof entry.exitCode === "number") &&
-    typeof entry.timedOut === "boolean" &&
-    typeof entry.output === "string"
-  );
-};
-
-/** Reads a stored verdict defensively: an older or damaged row must not break the list. */
-const verificationSummary = (json: string | null): CortexExecutionVerification | undefined => {
-  if (json === null) return undefined;
-  try {
-    const parsed = JSON.parse(json) as {
-      readonly verdict?: {
-        readonly state?: unknown;
-        readonly failed?: unknown;
-        readonly unavailable?: unknown;
-        readonly commandFailures?: unknown;
-      };
-    };
-    const verdict = parsed.verdict;
-    if (verdict === undefined) return undefined;
-    const state = verdict.state;
-    if (state !== "passed" && state !== "failed" && state !== "unavailable") return undefined;
-    if (!Array.isArray(verdict.failed) || !Array.isArray(verdict.unavailable)) return undefined;
-    const commandFailures = Array.isArray(verdict.commandFailures)
-      ? verdict.commandFailures.filter(isCommandFailure)
-      : [];
-    return {
-      state,
-      failed: verdict.failed.filter((item): item is string => typeof item === "string"),
-      unavailable: verdict.unavailable.filter((item): item is string => typeof item === "string"),
-      ...(commandFailures.length === 0 ? {} : { commandFailures }),
-    };
-  } catch {
-    return undefined;
-  }
-};
-
-export const cortexAttemptSummary = (
-  attempt: CortexExecutionStore.CortexExecutionAttempt,
-): CortexExecutionAttemptSummary => {
-  const verification = verificationSummary(attempt.verification_json);
-  return {
-    attemptId: attempt.attempt_id,
-    taskKey: attempt.task_key,
-    status: attempt.status,
-    threadId: attempt.thread_id,
-    worktreePath: attempt.worktree_path,
-    approvalBy: attempt.approval_by,
-    approvalAt: attempt.approval_at,
-    createdAt: attempt.created_at,
-    updatedAt: attempt.updated_at,
-    ...(attempt.end_reason === null ? {} : { endReason: attempt.end_reason }),
-    ...(verification === undefined ? {} : { verification }),
-  };
-};
-
-const planTaskSnapshot = (task: CortexPlanTask): CortexPlanTask => {
+const planTaskSnapshot = (
+  task: CortexPlanTask,
+  retryContext?: string,
+): CortexExecutionTaskSnapshot => {
   const snapshot = { ...task };
   delete snapshot.verificationStatus;
-  return snapshot;
+  return retryContext === undefined ? snapshot : { ...snapshot, retryContext };
+};
+
+const RETRY_OUTPUT_LIMIT = 2_000;
+
+/** What a retry tells its thread about the run it replaces. */
+export const cortexRetryContext = (attempt: CortexExecutionAttemptSummary): string => {
+  const lines = [`The previous attempt ended as ${attempt.status.replaceAll("_", " ")}.`];
+  if (attempt.endReason !== undefined) {
+    lines.push(`Previous end reason: ${attempt.endReason.replaceAll("_", " ")}.`);
+  }
+  const failures = attempt.verification?.commandFailures ?? [];
+  if (failures.length > 0) {
+    lines.push("", "Failed verification checks from that attempt:");
+    for (const failure of failures) {
+      lines.push(
+        `- ${failure.check}: ${failure.command} (${
+          failure.timedOut ? "timed out" : `exit code ${failure.exitCode ?? "unknown"}`
+        })`,
+      );
+      const output = redactCortexSecrets(failure.output.trim()).slice(0, RETRY_OUTPUT_LIMIT);
+      if (output !== "") lines.push(...output.split("\n").map((line) => `  ${line}`));
+    }
+  }
+  return lines.join("\n");
 };
 
 export class CortexExecutions extends Context.Service<
@@ -95,6 +69,9 @@ export class CortexExecutions extends Context.Service<
     readonly list: (
       projectId: ProjectId,
     ) => Effect.Effect<ReadonlyArray<CortexExecutionAttemptSummary>, ProjectCortexExecutionError>;
+    readonly subscribe: (
+      projectId: ProjectId,
+    ) => Stream.Stream<ProjectCortexExecutionsResult, ProjectCortexExecutionError>;
     readonly approve: (input: {
       readonly projectId: ProjectId;
       readonly attemptId: string;
@@ -106,8 +83,11 @@ export class CortexExecutions extends Context.Service<
     readonly create: (input: {
       readonly projectId: ProjectId;
       readonly taskKey: string;
+      readonly autoApproveRisk?: CortexAutoApproveRisk | null;
       readonly attemptId: string;
       readonly at: string;
+      /** The previous attempt whose end reason and failed checks seed this one. */
+      readonly retryOfAttemptId?: string;
     }) => Effect.Effect<CortexExecutionAttemptSummary, ProjectCortexExecutionError>;
     readonly start: (input: {
       readonly projectId: ProjectId;
@@ -120,11 +100,24 @@ export class CortexExecutions extends Context.Service<
       readonly attemptId: string;
       readonly at: string;
     }) => Effect.Effect<CortexExecutionAttemptSummary, ProjectCortexExecutionError>;
+    readonly undo: (input: {
+      readonly projectId: ProjectId;
+      readonly attemptId: string;
+      readonly at: string;
+    }) => Effect.Effect<CortexExecutionAttemptSummary, ProjectCortexExecutionError>;
+    /** Retries landing a verified attempt whose automatic success transition did not complete. */
+    readonly land: (input: {
+      readonly projectId: ProjectId;
+      readonly attemptId: string;
+      readonly at: string;
+    }) => Effect.Effect<CortexExecutionAttemptSummary, ProjectCortexExecutionError>;
   }
 >()("t3/workspace/CortexExecutions") {}
 
 const make = Effect.gen(function* () {
   const store = yield* CortexExecutionStore.CortexExecutionStore;
+  const decisions = yield* CortexDecisions.CortexDecisions;
+  const landing = yield* CortexSuccessTransition.CortexSuccessTransition;
   const supervisor = yield* CortexAttemptSupervisor.CortexAttemptSupervisor;
   const projectService = yield* ProjectService.ProjectService;
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
@@ -170,6 +163,20 @@ const make = Effect.gen(function* () {
     },
   );
 
+  // Subscribing before the first read buffers a change that lands between the two, so the
+  // snapshot can never be older than a change the client has already been told about.
+  const subscribe: CortexExecutions["Service"]["subscribe"] = (projectId) =>
+    Stream.unwrap(
+      Effect.gen(function* () {
+        const subscription = yield* PubSub.subscribe(store.changes);
+        const snapshot = list(projectId).pipe(Effect.map((attempts) => ({ attempts })));
+        return Stream.concat(
+          Stream.fromEffect(snapshot),
+          Stream.fromSubscription(subscription).pipe(Stream.mapEffect(() => snapshot)),
+        );
+      }),
+    );
+
   const approve: CortexExecutions["Service"]["approve"] = Effect.fn("CortexExecutions.approve")(
     function* (input) {
       const attempt = yield* store.get(input.attemptId).pipe(
@@ -184,27 +191,50 @@ const make = Effect.gen(function* () {
         return yield* notFound(input.projectId, input.attemptId);
       }
 
-      yield* store
-        .decide({
-          attemptId: input.attemptId,
-          actor: input.actor,
-          approved: input.approved ?? true,
-          at: input.at,
-        })
+      const pendingDecision = yield* decisions
+        .findPendingForAttempt(input.projectId, input.attemptId)
         .pipe(
           Effect.mapError((cause) =>
-            cause._tag === "CortexExecutionStateError"
-              ? failure(
-                  input.projectId,
-                  "Cortex execution attempt is no longer awaiting approval.",
-                  { attemptId: input.attemptId },
-                )
-              : failure(input.projectId, "Failed to approve the Cortex execution attempt.", {
-                  attemptId: input.attemptId,
-                  cause,
-                }),
+            failure(input.projectId, cause.message, { attemptId: input.attemptId, cause }),
           ),
         );
+      if (pendingDecision !== null) {
+        yield* decisions
+          .resolve({
+            projectId: input.projectId,
+            decisionId: pendingDecision.decisionId,
+            action: input.approved === false ? "deny" : "approve",
+            actor: input.actor,
+            at: input.at,
+          })
+          .pipe(
+            Effect.mapError((cause) =>
+              failure(input.projectId, cause.message, { attemptId: input.attemptId, cause }),
+            ),
+          );
+      } else {
+        yield* store
+          .decide({
+            attemptId: input.attemptId,
+            actor: input.actor,
+            approved: input.approved ?? true,
+            at: input.at,
+          })
+          .pipe(
+            Effect.mapError((cause) =>
+              cause._tag === "CortexExecutionStateError"
+                ? failure(
+                    input.projectId,
+                    "Cortex execution attempt is no longer awaiting approval.",
+                    { attemptId: input.attemptId },
+                  )
+                : failure(input.projectId, "Failed to approve the Cortex execution attempt.", {
+                    attemptId: input.attemptId,
+                    cause,
+                  }),
+            ),
+          );
+      }
 
       const updated = yield* store.get(input.attemptId).pipe(
         Effect.mapError((cause) =>
@@ -255,12 +285,55 @@ const make = Effect.gen(function* () {
           `Cortex plan task "${input.taskKey}" was not found or is not open.`,
         );
       }
+      const eligibleTaskKeys = cortexDependencyEligibleTaskKeys(planFile.cortexPlan);
+      if (eligibleTaskKeys === undefined || !eligibleTaskKeys.includes(task.key)) {
+        return yield* failure(
+          input.projectId,
+          `Cortex plan task "${input.taskKey}" is not dependency-eligible.`,
+        );
+      }
+
+      let retryContext: string | undefined;
+      const retryOfAttemptId = input.retryOfAttemptId;
+      if (retryOfAttemptId !== undefined) {
+        const previous = yield* store.get(retryOfAttemptId).pipe(
+          Effect.mapError((cause) =>
+            failure(input.projectId, "Failed to read Cortex execution attempts.", {
+              attemptId: retryOfAttemptId,
+              cause,
+            }),
+          ),
+        );
+        if (
+          !previous ||
+          previous.project_id !== input.projectId ||
+          previous.task_key !== input.taskKey
+        ) {
+          return yield* failure(
+            input.projectId,
+            "The Cortex attempt to retry was not found for this task.",
+            { attemptId: retryOfAttemptId },
+          );
+        }
+        if (
+          previous.status !== "blocked" &&
+          previous.status !== "rejected" &&
+          previous.status !== "interrupted"
+        ) {
+          return yield* failure(
+            input.projectId,
+            "Only blocked, rejected or interrupted Cortex attempts can be retried.",
+            { attemptId: retryOfAttemptId },
+          );
+        }
+        retryContext = cortexRetryContext(cortexAttemptSummary(previous));
+      }
 
       yield* store
         .create({
           attemptId: input.attemptId,
           projectId: input.projectId,
-          task: planTaskSnapshot(task),
+          task: planTaskSnapshot(task, retryContext),
           at: input.at,
         })
         .pipe(
@@ -275,6 +348,23 @@ const make = Effect.gen(function* () {
                   attemptId: input.attemptId,
                   cause,
                 }),
+          ),
+        );
+
+      yield* decisions
+        .createAttemptDecision({
+          projectId: input.projectId,
+          attemptId: input.attemptId,
+          task: planTaskSnapshot(task, retryContext),
+          autoApproveRisk: input.autoApproveRisk ?? null,
+          at: input.at,
+        })
+        .pipe(
+          Effect.mapError((cause) =>
+            failure(input.projectId, cause.message, {
+              attemptId: input.attemptId,
+              cause,
+            }),
           ),
         );
 
@@ -334,6 +424,16 @@ const make = Effect.gen(function* () {
             const preview = file.cortexPlan;
             if (preview === undefined || preview.validationError !== null) return null;
             const completed = new Set(preview.completed);
+            const currentTask = preview.tasks.find(
+              (candidate) => candidate.key === attempt.task_key,
+            );
+            if (
+              currentTask === undefined ||
+              preview.completed.includes(attempt.task_key) ||
+              !cortexPlanTaskMatchesSnapshot(currentTask, attempt.task)
+            ) {
+              return null;
+            }
             return {
               completed: attempt.task.dependsOn.filter((key) => completed.has(key)),
               incomplete: attempt.task.dependsOn.filter((key) => !completed.has(key)),
@@ -344,7 +444,7 @@ const make = Effect.gen(function* () {
       if (planDependencies === null) {
         return yield* failure(
           input.projectId,
-          "The Cortex plan is unavailable, so task dependencies cannot be checked.",
+          "The Cortex plan changed or is unavailable, so the approved task cannot be checked.",
           { attemptId: input.attemptId },
         );
       }
@@ -431,7 +531,11 @@ const make = Effect.gen(function* () {
       if (!attempt || attempt.project_id !== input.projectId) {
         return yield* notFound(input.projectId, input.attemptId);
       }
-      if (attempt.status !== "running" && attempt.status !== "verifying") {
+      if (
+        attempt.status !== "approved" &&
+        attempt.status !== "running" &&
+        attempt.status !== "verifying"
+      ) {
         return yield* failure(
           input.projectId,
           "Cortex execution attempt cannot be cancelled in its current state.",
@@ -495,7 +599,141 @@ const make = Effect.gen(function* () {
     },
   );
 
-  return CortexExecutions.of({ list, approve, create, start, cancel });
+  const undo: CortexExecutions["Service"]["undo"] = Effect.fn("CortexExecutions.undo")(
+    function* (input) {
+      const attempt = yield* store.get(input.attemptId).pipe(
+        Effect.mapError((cause) =>
+          failure(input.projectId, "Failed to read Cortex execution attempts.", {
+            attemptId: input.attemptId,
+            cause,
+          }),
+        ),
+      );
+      if (!attempt || attempt.project_id !== input.projectId)
+        return yield* notFound(input.projectId, input.attemptId);
+      yield* landing
+        .undo({
+          projectId: input.projectId,
+          attemptId: input.attemptId,
+          at: input.at,
+        })
+        .pipe(
+          Effect.mapError((cause) =>
+            failure(input.projectId, cause.message, {
+              attemptId: input.attemptId,
+              cause,
+            }),
+          ),
+        );
+      const updated = yield* store.get(input.attemptId).pipe(
+        Effect.mapError((cause) =>
+          failure(input.projectId, "Failed to read Cortex execution attempts.", {
+            attemptId: input.attemptId,
+            cause,
+          }),
+        ),
+      );
+      if (!updated) return yield* notFound(input.projectId, input.attemptId);
+      return cortexAttemptSummary(updated);
+    },
+  );
+
+  const land: CortexExecutions["Service"]["land"] = Effect.fn("CortexExecutions.land")(
+    function* (input) {
+      const attempt = yield* store.get(input.attemptId).pipe(
+        Effect.mapError((cause) =>
+          failure(input.projectId, "Failed to read Cortex execution attempts.", {
+            attemptId: input.attemptId,
+            cause,
+          }),
+        ),
+      );
+      if (!attempt || attempt.project_id !== input.projectId)
+        return yield* notFound(input.projectId, input.attemptId);
+      let landingDecision = yield* decisions
+        .findLatestLandingForAttempt(input.projectId, input.attemptId)
+        .pipe(
+          Effect.mapError((cause) =>
+            failure(input.projectId, cause.message, {
+              attemptId: input.attemptId,
+              cause,
+            }),
+          ),
+        );
+      if (
+        attempt.task.impact >= 4 &&
+        (landingDecision === null ||
+          landingDecision.status === "denied" ||
+          landingDecision.status === "deferred" ||
+          landingDecision.status === "failed")
+      ) {
+        landingDecision = yield* decisions
+          .createLandingDecision({
+            projectId: input.projectId,
+            attemptId: input.attemptId,
+            task: attempt.task,
+            at: input.at,
+          })
+          .pipe(
+            Effect.mapError((cause) =>
+              failure(input.projectId, cause.message, {
+                attemptId: input.attemptId,
+                cause,
+              }),
+            ),
+          );
+      }
+      if (attempt.task.impact >= 4 && landingDecision?.status !== "approved") {
+        return yield* failure(
+          input.projectId,
+          landingDecision?.status === "pending"
+            ? "High-impact landing is waiting for a decision in the Cortex decision cards."
+            : "A new landing review is required before this high-impact work can be landed.",
+          { attemptId: input.attemptId },
+        );
+      }
+      if (
+        landingDecision !== null &&
+        (landingDecision.status === "pending" ||
+          landingDecision.status === "denied" ||
+          landingDecision.status === "deferred")
+      ) {
+        return yield* failure(
+          input.projectId,
+          landingDecision.status === "pending"
+            ? "Landing is waiting for a decision in the Cortex decision cards."
+            : "Landing was not approved. Request a new review before trying again.",
+          { attemptId: input.attemptId },
+        );
+      }
+      yield* landing
+        .land({
+          projectId: input.projectId,
+          attemptId: input.attemptId,
+          at: input.at,
+        })
+        .pipe(
+          Effect.mapError((cause) =>
+            failure(input.projectId, cause.message, {
+              attemptId: input.attemptId,
+              cause,
+            }),
+          ),
+        );
+      const updated = yield* store.get(input.attemptId).pipe(
+        Effect.mapError((cause) =>
+          failure(input.projectId, "Failed to read Cortex execution attempts.", {
+            attemptId: input.attemptId,
+            cause,
+          }),
+        ),
+      );
+      if (!updated) return yield* notFound(input.projectId, input.attemptId);
+      return cortexAttemptSummary(updated);
+    },
+  );
+
+  return CortexExecutions.of({ list, subscribe, approve, create, start, cancel, undo, land });
 });
 
 export const layer = Layer.effect(CortexExecutions, make);

@@ -1311,6 +1311,54 @@ it.effect("keeps delegated child pull-request links independent of the parent", 
     const parentAfterChildLink = yield* projections.getThreadProjection(parentThreadId);
     assert.deepEqual(parentAfterChildLink.thread.linkedPullRequest, parentPullRequest);
     assert.deepEqual(parentAfterChildLink.thread.pullRequests, parent.thread.pullRequests);
+
+    const now = yield* DateTime.now;
+    yield* projections.apply({
+      id: EventId.make("parent-pr-finished"),
+      type: "run.updated",
+      threadId: parentThreadId,
+      runId: parentRun.id,
+      occurredAt: now,
+      payload: { ...parentRun, status: "completed", completedAt: now },
+    });
+    const review = {
+      commandId: CommandId.make("review-completed-parent-pr"),
+      parentThreadId,
+      projectId,
+      worktreePath: "/repo-worktree",
+      parentRunId: parentRun.id,
+      parentNodeId: parentRun.rootNodeId!,
+      task: "Review the patch",
+      title: "Independent review",
+      modelSelection: { ...modelSelection, model: "review-model" },
+    };
+    assert.isTrue(
+      yield* Effect.isFailure(
+        orchestrator.dispatch({
+          ...review,
+          type: "delegated_task.request",
+          commandId: CommandId.make("delegate-after-completion"),
+          createdBy: "agent",
+          creationSource: "mcp",
+          runtimeMode: "approval-required",
+          interactionMode: "plan",
+        }),
+      ),
+    );
+    yield* orchestrator.dispatch({ ...review, type: "delegated_task.review.request" });
+    const reviewed = yield* projections.getThreadRecords(parentThreadId, ["subagents", "runs"]);
+    const reviewer = reviewed.subagents.find((task) => task.title === review.title)!;
+    assert.equal(reviewer.runId, parentRun.id);
+    assert.equal(reviewer.completionDelivery?.state, "disposed");
+    const childReview = yield* projections.getThreadRecords(reviewer.childThreadId!, ["runs"]);
+    assert.equal(childReview.thread.lineage.parentThreadId, parentThreadId);
+    assert.equal(childReview.thread.lineage.relationshipToParent, "subagent");
+    assert.equal(childReview.thread.worktreePath, review.worktreePath);
+    assert.equal(childReview.thread.runtimeMode, "approval-required");
+    assert.equal(childReview.thread.interactionMode, "plan");
+    assert.deepEqual(childReview.runs[0]?.modelSelection, review.modelSelection);
+    assert.equal(reviewed.runs.length, 1);
+    assert.equal(reviewed.runs[0]?.status, "completed");
   }).pipe(Effect.provide(layerTest)),
 );
 

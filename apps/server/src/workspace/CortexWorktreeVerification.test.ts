@@ -92,6 +92,42 @@ it.live("requires a clean worktree before recording a baseline", () =>
   ),
 );
 
+it.live(
+  "enforces the committed file policy on both ends of renames before running checks or sharing a diff",
+  () =>
+    Effect.gen(function* () {
+      const { fs, path, project, worktree, git } = yield* setup;
+      const policy = ".cortex/file-policy.json";
+      yield* fs.makeDirectory(path.join(project, ".cortex"));
+      yield* fs.writeFileString(
+        path.join(project, policy),
+        JSON.stringify({ allow: ["public/"], deny: ["tracked.txt"] }),
+      );
+      yield* git(project, "add", policy);
+      yield* git(project, "commit", "-m", "policy");
+      yield* git(worktree, "pull", "--ff-only", project, "HEAD");
+      const verifier = yield* CortexWorktreeVerification.CortexWorktreeVerification;
+      const baseline = yield* verifier.capture({ projectRoot: project, worktreeRoot: worktree });
+      assert.isNotNull(baseline);
+      yield* fs.makeDirectory(path.join(worktree, "public"));
+      const allowed = path.join(worktree, "public", "test.txt");
+      yield* fs.writeFileString(allowed, "hello\n");
+      const inspect = () =>
+        verifier.inspect({
+          baseline: baseline!,
+          task: { ...task, selfCheck: false, crossReview: true },
+        });
+      assert.equal((yield* inspect()).evidence.filePolicy, "passed");
+      yield* git(worktree, "mv", "tracked.txt", "public/moved.txt");
+      const rename = yield* inspect();
+      assert.equal(rename.evidence.filePolicy, "failed");
+      assert.deepEqual(rename.evidence.commands, ["unavailable"]);
+      assert.isNull(rename.reviewDiff);
+      yield* fs.writeFileString(path.join(worktree, policy), "{}");
+      assert.equal((yield* inspect()).verdict.state, "failed");
+    }).pipe(Effect.provide(services)),
+);
+
 it.live("observes file content, so same-status edits change the snapshot digest", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -143,7 +179,7 @@ it.live("refuses to observe once the worktree moves to another commit", () =>
   ),
 );
 
-it.live("never reports Git bookkeeping alone as a passed verdict", () =>
+it.live("does not treat Git bookkeeping alone as verification", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const { fs, path, project, worktree } = yield* setup;
@@ -157,15 +193,15 @@ it.live("never reports Git bookkeeping alone as a passed verdict", () =>
       });
       assert.isNotNull(inspection.snapshot);
       assert.equal(inspection.evidence.changeTracking, "passed");
+      assert.equal(inspection.evidence.secrets, "passed");
       assert.equal(inspection.evidence.changes, "passed");
       assert.equal(inspection.verdict.state, "unavailable");
-      assert.include(inspection.verdict.unavailable, "secrets");
       assert.equal(yield* fs.readFileString(path.join(project, "tracked.txt")), "original\n");
     }).pipe(Effect.provide(services)),
   ),
 );
 
-it.live("runs the declared checks in the worktree and feeds the self-check parser", () =>
+it.live("passes declared checks after the required secrets scan passes", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const { fs, path, project, worktree } = yield* setup;
@@ -181,8 +217,87 @@ it.live("runs the declared checks in the worktree and feeds the self-check parse
       });
       assert.deepEqual(inspection.evidence.commands, ["passed"]);
       assert.equal(inspection.evidence.selfCheck, "passed");
+      assert.equal(inspection.evidence.secrets, "passed");
+      assert.isUndefined(inspection.evidence.filePolicy);
       assert.equal(inspection.verdict.state, "passed");
       assert.deepEqual(inspection.verdict.failed, []);
+    }).pipe(Effect.provide(services)),
+  ),
+);
+
+it.live("scans the staged blob even when the working file no longer contains the secret", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { fs, path, project, worktree, git } = yield* setup;
+      const verifier = yield* CortexWorktreeVerification.CortexWorktreeVerification;
+      const baseline = yield* verifier.capture({ projectRoot: project, worktreeRoot: worktree });
+      assert.isNotNull(baseline);
+      yield* fs.writeFileString(
+        path.join(worktree, "tracked.txt"),
+        "sk-testcredentialvalue123456\n",
+      );
+      yield* git(worktree, "add", "tracked.txt");
+      yield* fs.writeFileString(path.join(worktree, "tracked.txt"), "clean working copy\n");
+
+      const inspection = yield* verifier.inspect({
+        baseline: baseline!,
+        task: { ...task, selfCheck: false },
+      });
+
+      assert.equal(inspection.evidence.secrets, "failed");
+      assert.equal(inspection.verdict.state, "failed");
+      assert.include(inspection.verdict.failed, "secrets");
+    }).pipe(Effect.provide(services)),
+  ),
+);
+
+it.live("checks for a citation URL in research output", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { project, worktree } = yield* setup;
+      const verifier = yield* CortexWorktreeVerification.CortexWorktreeVerification;
+      const baseline = yield* verifier.capture({ projectRoot: project, worktreeRoot: worktree });
+      assert.isNotNull(baseline);
+      const inspection = yield* verifier.inspect({
+        baseline: baseline!,
+        task: {
+          ...task,
+          taskType: "research",
+          verification: ["git rev-parse --verify HEAD"],
+          selfCheck: false,
+          requireChanges: false,
+        },
+        selfCheckOutput: "Source: https://example.invalid/research",
+      });
+
+      assert.equal(inspection.evidence.researchCitations, "passed");
+      assert.equal(inspection.verdict.state, "passed");
+    }).pipe(Effect.provide(services)),
+  ),
+);
+
+it.live("fails research verification when the output contains no citation URL", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { project, worktree } = yield* setup;
+      const verifier = yield* CortexWorktreeVerification.CortexWorktreeVerification;
+      const baseline = yield* verifier.capture({ projectRoot: project, worktreeRoot: worktree });
+      assert.isNotNull(baseline);
+      const inspection = yield* verifier.inspect({
+        baseline: baseline!,
+        task: {
+          ...task,
+          taskType: "research",
+          verification: ["git rev-parse --verify HEAD"],
+          selfCheck: false,
+          requireChanges: false,
+        },
+        selfCheckOutput: "The finding is supported by the report.",
+      });
+
+      assert.equal(inspection.evidence.researchCitations, "failed");
+      assert.equal(inspection.verdict.state, "failed");
+      assert.include(inspection.verdict.failed, "research-citations");
     }).pipe(Effect.provide(services)),
   ),
 );
